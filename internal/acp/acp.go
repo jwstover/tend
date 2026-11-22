@@ -36,6 +36,7 @@ const (
 // The error codes tend tells apart.
 const (
 	CodeAuthRequired   = -32000
+	CodeQuotaExceeded  = -32003
 	CodeMethodNotFound = -32601
 	CodeInvalidParams  = -32602
 )
@@ -64,6 +65,17 @@ type Error struct {
 }
 
 func (e *Error) Error() string { return e.Message }
+
+// ErrorKindRateLimit is the QuotaData.ErrorKind of a request claude's API
+// refused for its rate or the account's usage.
+const ErrorKindRateLimit = "rate_limit"
+
+// QuotaData is what an error says of a usage limit: when it resets, on a
+// CodeQuotaExceeded of either adapter, and claude's kind of error.
+type QuotaData struct {
+	ResetsAt  string `json:"resetsAt"` // RFC 3339, "" when not known
+	ErrorKind string `json:"errorKind"`
+}
 
 // Parse reads one line.
 func Parse(line []byte) (Message, error) {

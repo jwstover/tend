@@ -360,6 +360,7 @@ func (d *driver) turnDone(key string, u *task.SessionUpdate) {
 		if rep.err != nil {
 			message := d.explain(rep.err).Error()
 			u.PromptState, u.Error, u.Result.Error = task.PromptFailed, &message, message
+			u.Result.UsageLimit = usageLimit(rep.err)
 			return
 		}
 		var r acp.PromptResult

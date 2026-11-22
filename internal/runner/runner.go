@@ -164,8 +164,29 @@ type Runner struct {
 	// running or waiting_review, as when it was paused just before. Without
 	// it a takeover claims a paused run.
 	KeepPaused bool
-	logMu      sync.Mutex
+	// UsageLimitGrace is how long past a usage limit's reset time the
+	// runner waits before resuming the step; zero means
+	// DefaultUsageLimitGrace. UsageLimitFallback is the wait when the
+	// agent did not say when the limit resets; zero means
+	// DefaultUsageLimitFallback. Tests shrink both.
+	UsageLimitGrace    time.Duration
+	UsageLimitFallback time.Duration
+	logMu              sync.Mutex
 }
+
+// DefaultUsageLimitGrace is the margin past a usage limit's reset time
+// before a step resumes, so the first turn after the wait is not refused
+// by a clock a few seconds behind the API's.
+const DefaultUsageLimitGrace = 2 * time.Minute
+
+// DefaultUsageLimitFallback is how long a step waits when it hit a usage
+// limit but the stream carried no reset time (a bare 429).
+const DefaultUsageLimitFallback = 5 * time.Minute
+
+// UsageLimitResumePrompt is the turn sent to a step's session once the
+// usage limit that cut it off has reset.
+const UsageLimitResumePrompt = "Your previous turn was cut off by the account's usage limit, which has now reset. " +
+	"Review where you left off and complete the step as originally instructed."
 
 // DefaultPoll is how often the runner checks for a pause, cancel or gate
 // decision when Runner.Poll is zero. A human writes those, so a couple of
@@ -788,6 +809,10 @@ func (r *Runner) execStep(ctx context.Context, run workflow.Run, tk task.Task, s
 // turn also ends without finish_step the run fails, naming the step and
 // the outcomes it was supposed to return, rather than routing on a
 // guessed "done" -- the same reasoning as the denials rule.
+//
+// A step cut off by the account's usage limit is not a failure: the run
+// waits for the limit to reset and the same session is resumed
+// (waitOutUsageLimit), so unattended runs survive a quota window.
 func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, step workflow.Step, sr workflow.StepRun, res agent.HeadlessResult, runErr error, nudged bool) (workflow.StepRun, error) {
 	fin, err := r.Store.GetStepRun(ctx, sr.ID)
 	if err != nil {
@@ -811,6 +836,9 @@ func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, ste
 			runErr = agent.ErrNoResult
 		}
 		return workflow.StepRun{}, fmt.Errorf("step %q: %w: %w", step.Name, errNoResult, runErr)
+	}
+	if resetsAt, limited := res.UsageLimited(); limited {
+		return r.waitOutUsageLimit(ctx, run, tk, step, sr, resetsAt, nudged)
 	}
 	text, err := res.ResultOrError()
 	if err != nil {
@@ -850,6 +878,71 @@ func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, ste
 	}
 	r.logf("run %d: step %q finished without finish_step; recorded as %s", run.ID, step.Name, workflow.OutcomeDone)
 	return r.Store.GetStepRun(ctx, sr.ID)
+}
+
+// waitOutUsageLimit holds a step its session's usage limit cut off: the
+// run stays running while the runner sleeps until the limit resets
+// (resetsAt plus UsageLimitGrace, or UsageLimitFallback from now when the
+// agent gave no reset time), then resumes the step's own session with
+// UsageLimitResumePrompt over the same path a crash resume takes. A pause
+// or cancel during the wait stops it like it stops a step, and a resumed
+// session that hits the limit again simply waits again. A daemon stopped
+// mid-wait leaves the limited result as the step's last, so the next one
+// lands back here (resumeStep -> settle).
+func (r *Runner) waitOutUsageLimit(ctx context.Context, run workflow.Run, tk task.Task, step workflow.Step, sr workflow.StepRun, resetsAt time.Time, nudged bool) (workflow.StepRun, error) {
+	wake := r.usageLimitWake(resetsAt, time.Now())
+	r.logf("run %d: step %q hit the usage limit; resuming its session at %s",
+		run.ID, step.Name, wake.Local().Format("Jan 2 15:04"))
+	if err := r.sleepUntil(ctx, run.ID, wake); err != nil {
+		// As for a step stopped while it runs: only a pause keeps the session.
+		if cur, gerr := r.Store.GetRun(ctx, run.ID); errors.Is(err, errInterrupted) && gerr == nil && cur.State != workflow.RunPaused {
+			r.release(ctx, sr)
+		}
+		return workflow.StepRun{}, err
+	}
+	r.logf("run %d: usage limit reset; resuming step %q", run.ID, step.Name)
+	fin, err := r.execStep(ctx, run, tk, step, sr, UsageLimitResumePrompt, true, nudged)
+	if !errors.Is(err, errNoResult) {
+		return fin, err
+	}
+	r.logf("run %d: step %q could not be resumed (%v); starting it over", run.ID, step.Name, err)
+	return r.startOver(ctx, run, tk, step, sr)
+}
+
+// usageLimitWake is when a step cut off by a usage limit resuming at
+// resetsAt (zero when unknown) should resume, as of now.
+func (r *Runner) usageLimitWake(resetsAt, now time.Time) time.Time {
+	if resetsAt.IsZero() {
+		fallback := r.UsageLimitFallback
+		if fallback <= 0 {
+			fallback = DefaultUsageLimitFallback
+		}
+		return now.Add(fallback)
+	}
+	grace := r.UsageLimitGrace
+	if grace <= 0 {
+		grace = DefaultUsageLimitGrace
+	}
+	return resetsAt.Add(grace)
+}
+
+// sleepUntil waits until wake, checking the run's state every poll so a
+// pause or cancel ends the wait (errInterrupted), as does ctx.
+func (r *Runner) sleepUntil(ctx context.Context, runID int64, wake time.Time) error {
+	ticker := time.NewTicker(r.poll())
+	defer ticker.Stop()
+	for time.Now().Before(wake) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		case <-r.Wake:
+		}
+		if err := r.checkRun(ctx, runID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // waitGate parks the run at a gate step until someone records a decision

@@ -7,6 +7,7 @@ package sessionhost
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"strings"
 	"time"
 
@@ -46,6 +47,7 @@ type sdkResult struct {
 	Type              string            `json:"type"`
 	Result            string            `json:"result"`
 	PermissionDenials []json.RawMessage `json:"permission_denials"`
+	APIErrorStatus    int               `json:"api_error_status"`
 }
 
 // refuses reports whether answer to p turns the tool call down.
@@ -92,7 +94,29 @@ func (c *conversation) ownTurnDone(state string) {
 		if c.own.Error = c.own.Text; c.own.Error == "" {
 			c.own.Error = "a turn the agent took by itself failed"
 		}
+		// No request failed, so there is no error naming the reset.
+		if c.result != nil && c.result.APIErrorStatus == http.StatusTooManyRequests {
+			c.own.UsageLimit = &task.UsageLimit{}
+		}
 	}
+}
+
+// usageLimit is the usage limit a failed prompt ran into, nil when e is
+// another failure or a limit that waiting does not lift: codex reports a
+// spend limit with the same code, but no reset.
+func usageLimit(e *acp.Error) *task.UsageLimit {
+	var data acp.QuotaData
+	if len(e.Data) == 0 || json.Unmarshal(e.Data, &data) != nil {
+		return nil
+	}
+	resetsAt, err := time.Parse(time.RFC3339, data.ResetsAt)
+	switch {
+	case e.Code == acp.CodeQuotaExceeded && err == nil:
+		return &task.UsageLimit{ResetsAt: resetsAt}
+	case data.ErrorKind == acp.ErrorKindRateLimit:
+		return &task.UsageLimit{}
+	}
+	return nil
 }
 
 type reply struct {

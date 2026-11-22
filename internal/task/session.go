@@ -161,6 +161,14 @@ type TurnResult struct {
 	// Denials counts the tool calls it was refused.
 	Denials int    `json:"denials,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// UsageLimit is set when the account's usage limit is what ended it.
+	UsageLimit *UsageLimit `json:"usage_limit,omitempty"`
+}
+
+// UsageLimit is a usage limit that waiting lifts.
+type UsageLimit struct {
+	// ResetsAt is zero when the agent did not say.
+	ResetsAt time.Time `json:"resets_at,omitzero"`
 }
 
 // StepTranscript is the saved conversation of one session that ran a
