@@ -333,7 +333,8 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 			"and {{.Subtasks}}, the task's sub-tasks with ID, Title, State, IsBlocked and DependsOn). " +
 			"The template must render or the write is refused, since a broken template fails " +
 			"every run at launch. Every outcome the prompt tells the agent to finish with " +
-			"needs an edge (add_workflow_edge), or finish_step will refuse it at run time.",
+			"needs an edge (add_workflow_edge), or finish_step will refuse it at run time. " +
+			"Definitions are read live: a live run uses the new prompt the next time it starts this step.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		StepID   int64  `json:"step_id" jsonschema:"the step id"`
 		PromptMD string `json:"prompt_md" jsonschema:"the new prompt template, replacing the existing one"`

@@ -775,14 +775,7 @@ func dial(t *testing.T, store Store, taskID int64) *mcp.ClientSession {
 func dialStep(t *testing.T, store Store, taskID, stepRunID int64) *mcp.ClientSession {
 	t.Helper()
 	srv := mcp.NewServer(&mcp.Implementation{Name: "tend-test"}, nil)
-	registerTools(srv, store, taskID)
-	registerWorkflowTools(srv, store)
-	registerRunTools(srv, store, taskID)
-	registerBranchTools(srv, store, taskID)
-	registerScheduleTools(srv, store, taskID)
-	if stepRunID != 0 {
-		registerStepTools(srv, store, stepRunID)
-	}
+	registerAll(srv, store, taskID, stepRunID)
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
 	ctx := context.Background()

@@ -580,3 +580,57 @@ func TestAddWorkflowEdgeAcrossWorkflowsIsAnError(t *testing.T) {
 		t.Errorf("edge to an unknown step = %q, want not found", msg)
 	}
 }
+
+// A session tend did not launch runs `tend mcp` with no task: it can still
+// list workflows and change a step's prompt, and a live run's next step
+// run reads that prompt, since the runner reads the step when it starts it.
+func TestUnboundSessionAuthorsWorkflows(t *testing.T) {
+	store := newFakeStore()
+	seedStepRun(store)
+	cs := dial(t, store, 0)
+
+	names := toolNames(t, cs)
+	for _, want := range []string{"list_workflows", "set_step_prompt", "list_projects", "get_task", "create_task"} {
+		if !names[want] {
+			t.Errorf("unbound session lacks tool %q", want)
+		}
+	}
+
+	callTool[workflowsOut](t, cs, "list_workflows", map[string]any{})
+	g := callTool[workflowGraphOut](t, cs, "set_step_prompt", map[string]any{
+		"step_id": 10, "prompt_md": "Fixed prompt for {{.Task.Title}}",
+	})
+	if got := stepNamed(t, g, "implement").PromptMD; got != "Fixed prompt for {{.Task.Title}}" {
+		t.Errorf("prompt after set_step_prompt = %q", got)
+	}
+	if store.steps[10].PromptMD != "Fixed prompt for {{.Task.Title}}" {
+		t.Errorf("stored prompt = %q", store.steps[10].PromptMD)
+	}
+}
+
+// Tools that default to the bound task refuse clearly when there is none,
+// and work once the task is named.
+func TestUnboundSessionRefusesBoundTaskDefaults(t *testing.T) {
+	store := newFakeStore(task.Task{ID: 5, Title: "other"})
+	cs := dial(t, store, 0)
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"get_current_task", map[string]any{}},
+		{"set_task_state", map[string]any{"state": "doing"}},
+		{"append_task_body", map[string]any{"text": "x"}},
+		{"create_subtask", map[string]any{"title": "x"}},
+	} {
+		if msg := callToolErr(t, cs, tc.tool, tc.args); !strings.Contains(msg, "not bound to a task") {
+			t.Errorf("%s error = %q, want a not-bound message", tc.tool, msg)
+		}
+	}
+
+	got := callTool[taskOut](t, cs, "set_task_state", map[string]any{"state": "doing", "task_id": 5})
+	if got.State != "doing" {
+		t.Errorf("set_task_state with task_id: state = %q", got.State)
+	}
+	callTool[taskOut](t, cs, "create_task", map[string]any{"title": "new"})
+}
