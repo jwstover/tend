@@ -163,11 +163,15 @@ func registerTools(srv *mcp.Server, store Store, boundTaskID int64) {
 	}) (*mcp.CallToolResult, taskOut, error) {
 		// A new task belongs next to the session's own, not in Unsorted:
 		// the agent is working inside the bound task's project.
-		bound, err := store.GetTask(ctx, boundTaskID)
-		if err != nil {
-			return nil, taskOut{}, err
+		projectID := task.DefaultProjectID // unbound session: the default project
+		if boundTaskID != 0 {
+			bound, err := store.GetTask(ctx, boundTaskID)
+			if err != nil {
+				return nil, taskOut{}, err
+			}
+			projectID = bound.ProjectID
 		}
-		t, err := store.AddTaskWithBodyIn(ctx, bound.ProjectID, in.Title, in.BodyMD)
+		t, err := store.AddTaskWithBodyIn(ctx, projectID, in.Title, in.BodyMD)
 		if err != nil {
 			return nil, taskOut{}, err
 		}

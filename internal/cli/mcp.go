@@ -15,7 +15,7 @@ import (
 // command tree (internal/mcpserver.Store, not cli.Store).
 type MCPStoreFactory func(ctx context.Context, dbPath string) (mcpserver.Store, error)
 
-// newMcpCmd wires the hidden `tend mcp` command: one process per Claude
+// newMcpCmd wires the `tend mcp` command: one process per Claude
 // Code session, spawned by `claude` itself via --mcp-config (see
 // internal/agent.WriteMCPConfig), serving the task-scoped MCP tool
 // surface over stdio until stdin closes -- plus the workflow authoring
@@ -28,9 +28,25 @@ type MCPStoreFactory func(ctx context.Context, dbPath string) (mcpserver.Store, 
 func newMcpCmd(open func(ctx context.Context) (mcpserver.Store, error)) *cobra.Command {
 	var taskID, stepRunID int64
 	cmd := &cobra.Command{
-		Use:    "mcp",
-		Short:  "Run tend's MCP server, bound to one task",
-		Hidden: true,
+		Use:   "mcp",
+		Short: "Run tend's MCP server over stdio",
+		Long: `Run tend's MCP server over stdio.
+
+Without --task-id the server is unbound: it serves the workflow, step, edge,
+schedule, project and run tools, plus task tools that name their task by id.
+Tools that default to "the current task" ask for one. tend launches bound
+sessions itself (--task-id, --step-run-id); this form is for any other Claude
+session, e.g. to let it edit workflows:
+
+  claude mcp add --scope user tend -- tend mcp
+
+or an entry in an MCP config file such as devhub's
+~/.config/devhub/agent/mcp.json:
+
+  {"mcpServers": {"tend": {"command": "tend", "args": ["mcp"]}}}
+
+A step prompt changed this way applies to the next step run of a live
+workflow run: the runner reads the step when it starts it.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			s, err := open(cmd.Context())
 			if err != nil {
@@ -43,8 +59,7 @@ func newMcpCmd(open func(ctx context.Context) (mcpserver.Store, error)) *cobra.C
 			return mcpserver.New(s, taskID, stepRunID).Run(cmd.Context())
 		},
 	}
-	cmd.Flags().Int64Var(&taskID, "task-id", 0, "task this session is bound to")
+	cmd.Flags().Int64Var(&taskID, "task-id", 0, "task this session is bound to (omit for an unbound server)")
 	cmd.Flags().Int64Var(&stepRunID, "step-run-id", 0, "workflow step run this session is executing, if any")
-	_ = cmd.MarkFlagRequired("task-id")
 	return cmd
 }
