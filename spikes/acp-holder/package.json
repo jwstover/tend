@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "The pinned ACP adapter the holder spike runs",
+  "dependencies": { "@agentclientprotocol/claude-agent-acp": "0.118.0" }
+}
