@@ -73,7 +73,7 @@ Every feature decision defers to this principle. If a feature adds friction to c
 
 **Data layer**
 - `modernc.org/sqlite` — pure-Go SQLite, no cgo. This gives a single static, cross-compilable binary. Do not use a cgo driver.
-- `sqlc` — a dev tool / code generator, not a runtime dependency. Write SQL in `internal/store/queries`, run `sqlc generate` (or `make generate`), get type-safe Go in `internal/store/gen`. No ORM, no query builder.
+- `sqlc` — a dev tool / code generator, not a runtime dependency. Write SQL in `internal/store/queries`, run `sqlc generate` (or `make generate`, which also writes the daemon API's `openrpc.json`), get type-safe Go in `internal/store/gen`. No ORM, no query builder.
 - `github.com/pressly/goose/v3` — embeds `.sql` migrations (`internal/store/migrations`, via `embed.FS`) and applies them on startup.
 
 **CLI layer**
@@ -125,6 +125,13 @@ tend/
 │   │   ├── status.go          #   RunState.SessionStatus — maps a live run into the agent-session status vocabulary the TUI renders
 │   │   ├── cron.go            #   ParseCron / Next: the five-field cron expression, evaluated in local time
 │   │   └── schedule.go        #   Schedule, ScheduleClaim, ScheduleRunContext (what a scheduled run knows of its schedule), ErrScheduleBusy
+│   ├── api/                    # DAEMON API — the node daemon's local API as Go types (tend tasks #322, #326); zero I/O, imports nothing from tend. No daemon serves it yet
+│   │   ├── api.go / methods.go    #   frames, ids, the Access mark; every method with its params/result and whether it is local only
+│   │   ├── records.go / events.go / streams.go / errors.go   #   records and their enums, events, stream kinds, error kinds
+│   │   ├── schema.go              #   OpenRPC(): the schema generated from those types; openrpc.json is its checked-in output
+│   │   ├── compat.go              #   Breaking(released, current): what would break an older client
+│   │   ├── openrpcgen/            #   the generator `make generate` runs
+│   │   └── released/              #   one vX.Y.Z.json per release, added by the release workflow; never edited
 │   ├── settings/              # DOMAIN — the registry of user-facing preferences stored in the settings table: zero I/O, stdlib only (`settings.go`: Entry/Kind/Section, Entries/Lookup, Validate)
 │   ├── store/                 # PERSISTENCE — the ONLY place SQL lives.
 │   │   ├── migrations/        #   *.sql, embedded via embed.FS, applied by goose on startup
@@ -225,6 +232,7 @@ cli ──┬──→ store ──→ task, workflow ──→ (nothing)
       ├──→ mcpserver ──→ task, workflow   (its own Store interface, satisfied by *store.Store)
       ├──→ runner ──→ agent, workflow, task   (its own Store interface; the one package that *runs* claude/tmux commands)
       ├──→ agent   (process control: claude/tmux, hook parsing, session-id/mcp-config generation)
+      ├──→ api     (the daemon API's types and schema; depends on nothing, and nothing imports it yet)
       ├──→ settings (preference registry + validation; depends on nothing, may import vcs later for the diff-tool presets)
       ├──→ vcs     (git/but diff adapter; depends on nothing)
       ├──→ launchd (the schedule-tick launchd agent: plist + launchctl)
@@ -235,6 +243,7 @@ tui ──┴──→ store, agent, jira, vcs, workflow, usage, runner (Launch/
 ```
 
 - `task` and `workflow` (the two domain packages) know nothing about SQLite, exec, or HTTP. `workflow` is a sibling of `task`, not part of it: a workflow has its own vocabulary (Step, Edge, Run, StepRun) and is bound to a task only per run.
+- `api` is the wire format of the daemon's API and depends on nothing else in the module; it declares the domain's enums again so the format stays put when the domain moves (`parity_test.go` catches a value it is missing). Its rules: `omitempty` means optional, a pointer field must say it, every method and event says whether it is local only, and a change may only add (`internal/api/api.go`). After editing its types run `make generate`; a test fails while `openrpc.json` is out of date, and another when it breaks a released copy.
 - `store` is the only package that imports the generated SQL code or builds queries; it returns `task.*` and `workflow.*` values.
 - `agent` is the only package that builds `claude`/`tmux` commands or parses Claude Code hook payloads; it never runs a command itself, so it stays testable without a real terminal.
 - `usage` reads claude's own on-disk artifacts — session transcripts and a step's stream-json log — and imports only the standard library, so `agent`, `tui` and `cli` may all import it. It never shells out: running `claude` is `agent`'s job.
@@ -578,6 +587,7 @@ Fully automated; no manual tagging. The flow:
 
 1. **Commit** to `main` using Conventional Commits (§0.1).
 2. **release-please** (`.github/workflows/release.yml`) maintains an open `chore(main): release X.Y.Z` PR with the generated `CHANGELOG.md` and version bump. It owns the changelog and the GitHub release notes — don't touch them by hand.
+   The same workflow then copies `main`'s `internal/api/openrpc.json` to `internal/api/released/vX.Y.Z.json` on that PR's branch (`.github/scripts/store-api-schema.sh`), so each release stores its API schema with no manual step.
 3. **Merge that PR** to cut a release: release-please creates the `vX.Y.Z` tag and GitHub release, and **GoReleaser** (gated on `release_created` in the same workflow) cross-compiles static binaries (darwin/linux × amd64/arm64, `CGO_ENABLED=0`) and attaches the archives + `checksums.txt`.
 
 **Versioning rules** (pre-1.0, set in `release-please-config.json`): `feat` → minor, `fix` → patch, breaking → minor.
