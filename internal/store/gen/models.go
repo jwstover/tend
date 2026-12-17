@@ -24,6 +24,17 @@ type AgentSession struct {
 	Host              string
 }
 
+type ApiRequest struct {
+	DeviceID   string
+	RequestID  string
+	Method     string
+	Params     string
+	State      string
+	Result     string
+	CreatedAt  string
+	FinishedAt sql.NullString
+}
+
 type LogEntry struct {
 	ID        int64
 	TaskID    sql.NullInt64

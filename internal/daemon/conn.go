@@ -42,6 +42,7 @@ type conn struct {
 
 	mu         sync.Mutex
 	responses  []response
+	gone       bool // the writer has stopped
 	subscribed bool
 	held       bool // subscribed, and the snapshot is still being built
 	snapshot   *api.SnapshotEvent
@@ -154,13 +155,35 @@ func (c *conn) respond(m wire.Message, then func()) bool {
 		return false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.responses) >= maxResponses {
+	switch {
+	case c.gone:
+		c.mu.Unlock()
+		if then != nil {
+			then()
+		}
+		return false
+	case len(c.responses) >= maxResponses:
+		c.mu.Unlock()
 		return false
 	}
 	c.responses = append(c.responses, response{body: body, then: then})
+	c.mu.Unlock()
 	c.signal()
 	return true
+}
+
+// abandon runs what was to follow the responses that will not be written:
+// unsent, what was asked for still happens.
+func (c *conn) abandon() {
+	c.mu.Lock()
+	unsent := c.responses
+	c.responses, c.gone = nil, true
+	c.mu.Unlock()
+	for _, r := range unsent {
+		if r.then != nil {
+			r.then()
+		}
+	}
 }
 
 // hold starts collecting events ahead of a snapshot, so that nothing that
@@ -227,6 +250,7 @@ func (c *conn) tick() {
 
 func (c *conn) write() {
 	defer c.close()
+	defer c.abandon()
 	defer func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()

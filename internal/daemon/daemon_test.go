@@ -47,16 +47,20 @@ func testOptions(dbPath, version string) Options {
 	return Options{
 		DBPath: dbPath, Version: version,
 		PollInterval: 20 * time.Millisecond, Heartbeat: testBeat,
-		Open: func(ctx context.Context, dbPath string) (ChangeWatcher, func() error, error) {
+		Actions: testActions(dbPath),
+		Open: func(ctx context.Context, dbPath string) (Database, error) {
 			s, err := store.Open(ctx, dbPath)
 			if err != nil {
-				return nil, nil, err
+				return Database{}, err
 			}
 			w, err := s.Watch(ctx)
 			if err != nil {
-				return nil, nil, err
+				return Database{}, err
 			}
-			return w, func() error { return errors.Join(w.Close(), s.Close()) }, nil
+			return Database{
+				Changes: w, Requests: crashingRequests{s},
+				Close: func() error { return errors.Join(w.Close(), s.Close()) },
+			}, nil
 		},
 		Handlers: map[string]Handler{methodFile: func(_ context.Context, call *Call) (any, error) {
 			var p fileParams

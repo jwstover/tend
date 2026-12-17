@@ -52,17 +52,20 @@ func main() {
 		return daemon.Run(ctx, daemon.Options{
 			DBPath:  dbPath,
 			Version: version.String(),
-			Open: func(ctx context.Context, dbPath string) (daemon.ChangeWatcher, func() error, error) {
+			Open: func(ctx context.Context, dbPath string) (daemon.Database, error) {
 				s, err := store.Open(ctx, dbPath)
 				if err != nil {
-					return nil, nil, err
+					return daemon.Database{}, err
 				}
 				w, err := s.Watch(ctx)
 				if err != nil {
 					s.Close()
-					return nil, nil, err
+					return daemon.Database{}, err
 				}
-				return w, func() error { return errors.Join(w.Close(), s.Close()) }, nil
+				return daemon.Database{
+					Changes: w, Requests: s,
+					Close: func() error { return errors.Join(w.Close(), s.Close()) },
+				}, nil
 			},
 		})
 	}

@@ -1,7 +1,8 @@
 // Package daemon is tend's node daemon: one process per database that
 // serves the local API (internal/api) on a Unix socket. It runs no work
 // yet. It answers hello and the daemon.* methods, sends events, serves
-// streams, and notices other programs' writes to the database.
+// streams, notices other programs' writes to the database, and saves every
+// change asked of it before acting (requests.go).
 package daemon
 
 import (
@@ -31,8 +32,17 @@ type ChangeWatcher interface {
 	Changed(ctx context.Context) (bool, error)
 }
 
-// Handler answers one method. An error that is a *wire.Error reaches the
-// client as it is.
+// Database is the daemon's hold on the database.
+type Database struct {
+	Changes  ChangeWatcher
+	Requests Requests
+	// Close may be nil.
+	Close func() error
+}
+
+// Handler answers one method that changes nothing; an Action carries out
+// one that does. An error that is a *wire.Error reaches the client as it
+// is.
 type Handler func(ctx context.Context, call *Call) (any, error)
 
 // Call is one request as a Handler sees it.
@@ -58,13 +68,15 @@ type Options struct {
 	// APIVersions defaults to api.Version alone.
 	APIVersions []int
 	// Open opens the database, once this process is known to be the only
-	// daemon for it. close may be nil.
-	Open func(ctx context.Context, dbPath string) (w ChangeWatcher, close func() error, err error)
+	// daemon for it. It is required.
+	Open func(ctx context.Context, dbPath string) (Database, error)
 	// Snapshot fills in the live records, for events.subscribe and
 	// daemon.status. Nil means nothing is live.
 	Snapshot func(ctx context.Context) (api.SnapshotEvent, error)
 	// Handlers answers methods beyond the daemon's own.
 	Handlers map[string]Handler
+	// Actions carries out the methods that change something.
+	Actions map[string]Action
 
 	PollInterval time.Duration // how often the database is checked; 500ms
 	Heartbeat    time.Duration // api.HeartbeatSeconds
@@ -89,6 +101,14 @@ type server struct {
 	startedAt time.Time
 	methods   map[string]api.Access
 	stop      context.CancelFunc
+	ctx       context.Context // ends when the daemon stops
+
+	requests  Requests
+	actions   map[string]Action
+	changes   map[string]bool // the methods that need a request_id
+	recovered chan struct{}   // closed once unfinished requests are settled
+	claimMu   sync.Mutex
+	claims    map[string]chan struct{} // the requests being worked on
 
 	mu    sync.Mutex
 	conns map[*conn]struct{}
@@ -112,6 +132,12 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	if opts.peerUID == nil {
 		opts.peerUID = wire.PeerUID
+	}
+	if opts.Open == nil {
+		return errors.New("daemon.Options.Open is required")
+	}
+	if err := checkActions(opts.Actions, opts.Handlers); err != nil {
+		return err
 	}
 	// The lock lives beside the database, and the path has to resolve the
 	// same way before and after the database is created.
@@ -140,23 +166,25 @@ func Run(ctx context.Context, opts Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var watcher ChangeWatcher
-	if opts.Open != nil {
-		w, closeDB, err := opts.Open(ctx, paths.DB)
-		if err != nil {
-			return fmt.Errorf("opening the database: %w", err)
-		}
-		if closeDB != nil {
-			defer func() { _ = closeDB() }()
-		}
-		watcher = w
+	db, err := opts.Open(ctx, paths.DB)
+	if err != nil {
+		return fmt.Errorf("opening the database: %w", err)
+	}
+	if db.Close != nil {
+		defer func() { _ = db.Close() }()
 	}
 
 	s := &server{
 		opts: opts, paths: paths, log: opts.Logger,
 		instance: newInstanceID(), startedAt: time.Now().UTC(),
 		methods: map[string]api.Access{}, stop: cancel,
-		conns: map[*conn]struct{}{},
+		conns: map[*conn]struct{}{}, ctx: ctx,
+		requests: db.Requests, changes: changingMethods(),
+		actions:   map[string]Action{api.MethodDaemonStop: daemonControl, api.MethodDaemonRestart: daemonControl},
+		recovered: make(chan struct{}), claims: map[string]chan struct{}{},
+	}
+	for method, a := range opts.Actions {
+		s.actions[method], s.changes[method] = a, true
 	}
 	for _, m := range api.Methods() {
 		s.methods[m.Name] = m.Access
@@ -191,7 +219,9 @@ func Run(ctx context.Context, opts Options) error {
 
 	var wg sync.WaitGroup
 	wg.Go(func() { s.accept(ctx, listener, &wg) })
-	wg.Go(func() { s.watch(ctx, watcher, ours) })
+	wg.Go(func() { s.watch(ctx, db.Changes, ours) })
+	wg.Go(s.recoverRequests)
+	wg.Go(s.prune)
 
 	<-ctx.Done()
 	// The socket goes first, so that a client whose connection drops finds
@@ -376,13 +406,24 @@ func (s *server) handle(c *conn, m wire.Message) (result any, then func(), err e
 	access, known := s.methods[m.Method]
 	handler := s.opts.Handlers[m.Method]
 	if !known {
-		if handler == nil {
+		if handler == nil && !s.changes[m.Method] {
 			return nil, nil, &wire.Error{Code: wire.CodeMethodNotFound, Message: "unknown method " + m.Method}
 		}
 		access = api.AccessLocal
 	}
 	if access != api.AccessOpen && c.caller != api.CallerLocal {
 		return nil, nil, wire.Errorf(api.ErrNotAllowed, "%s can only be called at the machine", m.Method)
+	}
+
+	if s.changes[m.Method] {
+		result, fresh, err := s.change(c, m.Method, m.Params)
+		// Both only stop: the client that asked for a restart starts the
+		// new daemon, from its own executable. A repeat stops nothing.
+		if err == nil && fresh && isDaemonControl(m.Method) {
+			s.log.Info("asked to stop", "method", m.Method)
+			then = s.stop
+		}
+		return result, then, err
 	}
 
 	switch m.Method {
@@ -395,12 +436,6 @@ func (s *server) handle(c *conn, m wire.Message) (result any, then func(), err e
 			DaemonVersion: s.opts.Version, APIVersions: s.opts.APIVersions,
 			InstanceID: s.instance, StartedAt: s.startedAt, LiveRuns: len(snap.Runs),
 		}, nil, nil
-	case api.MethodDaemonStop, api.MethodDaemonRestart:
-		// Both only stop: the client that asked for a restart starts the
-		// new daemon, from its own executable.
-		// TODO(owner): save request_id with the request (tend task #328).
-		s.log.Info("asked to stop", "method", m.Method)
-		return api.Empty{}, s.stop, nil
 	case api.MethodEventsSubscribe:
 		c.hold()
 		return api.Empty{}, func() {
