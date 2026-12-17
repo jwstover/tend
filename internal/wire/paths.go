@@ -17,11 +17,22 @@ type Paths struct {
 	DB     string // the database, absolute with symlinks resolved
 	Dir    string // the directory holding the socket, open to the user only
 	Socket string
-	Lock   string
-	Log    string // beside the database
+	// OtherSocket is the socket's other possible place. A daemon started
+	// before the user logged in listens there.
+	OtherSocket string
+	Lock        string // beside the database
+	Log         string // beside the database
 }
 
-// PathsFor derives a database's daemon paths from the database path alone.
+// RunUserDir holds the per-user runtime directories. It is a variable for
+// tests.
+var RunUserDir = "/run/user"
+
+// PathsFor derives a database's daemon paths. The lock and log follow from
+// the database path alone, so there is one daemon whatever else differs
+// between processes. The socket directory depends on whether
+// /run/user/<uid> exists, which changes at login and logout, so both places
+// it can be are returned.
 //
 // The socket directory deliberately ignores $XDG_RUNTIME_DIR and $TMPDIR: a
 // shell, cron and launchd can each see different values, and two processes
@@ -38,13 +49,17 @@ func PathsFor(dbPath string) (Paths, error) {
 		abs = filepath.Join(dir, filepath.Base(abs))
 	}
 	uid := strconv.Itoa(os.Getuid())
-	dir := filepath.Join("/tmp", "tend-"+uid)
-	if runtime := filepath.Join("/run/user", uid); isDir(runtime) {
-		dir = filepath.Join(runtime, "tend")
+	dir, other := filepath.Join("/tmp", "tend-"+uid), filepath.Join(RunUserDir, uid, "tend")
+	if isDir(filepath.Dir(other)) {
+		dir, other = other, dir
 	}
 	sum := sha256.Sum256([]byte(abs))
-	name := filepath.Join(dir, hex.EncodeToString(sum[:8]))
-	return Paths{DB: abs, Dir: dir, Socket: name + ".sock", Lock: name + ".lock", Log: abs + ".daemon.log"}, nil
+	name := hex.EncodeToString(sum[:8]) + ".sock"
+	return Paths{
+		DB: abs, Dir: dir,
+		Socket: filepath.Join(dir, name), OtherSocket: filepath.Join(other, name),
+		Lock: abs + ".daemon.lock", Log: abs + ".daemon.log",
+	}, nil
 }
 
 func isDir(path string) bool {

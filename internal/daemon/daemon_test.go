@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,7 @@ import (
 const (
 	envDB      = "TEND_TEST_DAEMON_DB"
 	envVersion = "TEND_TEST_DAEMON_VERSION"
+	envRunUser = "TEND_TEST_DAEMON_RUN_USER"
 	methodFile = "test.file"
 	testBeat   = 100 * time.Millisecond
 )
@@ -71,6 +74,7 @@ func testOptions(dbPath, version string) Options {
 
 func TestMain(m *testing.M) {
 	if db := os.Getenv(envDB); db != "" {
+		wire.RunUserDir = os.Getenv(envRunUser)
 		if err := Run(context.Background(), testOptions(db, os.Getenv(envVersion))); err != nil {
 			os.Stderr.WriteString(err.Error() + "\n")
 			os.Exit(1)
@@ -113,7 +117,7 @@ func newEnv(t *testing.T) *env {
 			}
 		}
 		os.Remove(paths.Socket)
-		os.Remove(paths.Lock)
+		os.Remove(paths.OtherSocket)
 	})
 	return e
 }
@@ -123,7 +127,7 @@ func (e *env) options(version string) daemonclient.Options {
 		DBPath: e.db, Version: version, SilenceLimit: 10 * testBeat,
 		Command: func(db string) (*exec.Cmd, error) {
 			cmd := exec.Command(os.Args[0])
-			cmd.Env = append(os.Environ(), envDB+"="+db, envVersion+"="+version)
+			cmd.Env = append(os.Environ(), envDB+"="+db, envVersion+"="+version, envRunUser+"="+wire.RunUserDir)
 			// The pid is only known once started, so it is read back from
 			// cmd at cleanup time.
 			e.t.Cleanup(func() {
@@ -289,6 +293,73 @@ func TestEachDatabaseHasItsOwnDaemon(t *testing.T) {
 	ca, cb := a.dial("v1.0.0"), b.dial("v1.0.0")
 	if instance(t, ca) == instance(t, cb) || a.paths.Socket == b.paths.Socket {
 		t.Error("two databases share a daemon")
+	}
+}
+
+// /run/user/<uid> appears when the user logs in, so a daemon started before
+// (by cron, say) listens somewhere other than where a later process looks
+// first.
+func TestOneDaemonAcrossSocketDirectories(t *testing.T) {
+	defer func(dir string) { wire.RunUserDir = dir }(wire.RunUserDir)
+	// A short name: a socket path is limited to about 100 bytes.
+	runUser, err := os.MkdirTemp("", "ru")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(runUser) })
+	wire.RunUserDir = runUser
+
+	e := newEnv(t)
+	want := instance(t, e.dial("v1.0.0"))
+
+	// Log in.
+	if err := os.Mkdir(filepath.Join(runUser, strconv.Itoa(os.Getuid())), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := wire.PathsFor(e.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if paths.Socket != e.paths.OtherSocket || paths.OtherSocket != e.paths.Socket || paths.Lock != e.paths.Lock {
+		t.Fatalf("paths %+v and %+v", paths, e.paths)
+	}
+	if got := instance(t, e.dial("v1.0.0")); got != want {
+		t.Errorf("client reached instance %s, want %s", got, want)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*lockWait)
+	defer cancel()
+	if err := Run(ctx, testOptions(e.db, "v1.0.0")); err != nil || ctx.Err() != nil {
+		t.Errorf("second daemon: %v, %v", err, ctx.Err())
+	}
+	if _, err := os.Lstat(paths.Socket); err == nil {
+		t.Error("a second daemon made its own socket")
+	}
+
+	// A dead daemon's socket in the other directory is not trusted.
+	e.kill()
+	if got := instance(t, e.dial("v1.0.0")); got == want {
+		t.Error("still the killed daemon")
+	}
+	for path, exists := range map[string]bool{paths.Socket: true, paths.OtherSocket: false} {
+		if _, err := os.Lstat(path); (err == nil) != exists {
+			t.Errorf("%s exists = %v, want %v", path, err == nil, exists)
+		}
+	}
+}
+
+// The daemon must not pin its starter's working directory.
+func TestDaemonRunsBesideItsDatabase(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reads /proc")
+	}
+	e := newEnv(t)
+	e.dial("v1.0.0")
+	cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", e.pid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Dir(e.paths.DB); cwd != want {
+		t.Errorf("cwd = %s, want %s", cwd, want)
 	}
 }
 

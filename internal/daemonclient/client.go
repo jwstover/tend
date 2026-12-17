@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -203,9 +202,9 @@ func (c *Client) connect(ctx context.Context) (*link, error) {
 	// More than one restart happens only while an older program keeps
 	// starting its own daemon first.
 	for restarts := 0; ; restarts++ {
-		nc, err := c.dial()
+		nc, err := wire.Dial(c.paths)
 		if err != nil {
-			if !noDaemon(err) {
+			if !wire.NoDaemon(err) {
 				return nil, fmt.Errorf("connecting to the tend daemon: %w", err)
 			}
 			if c.opts.NoStart {
@@ -248,30 +247,6 @@ func (c *Client) connect(ctx context.Context) (*link, error) {
 	}
 }
 
-func (c *Client) dial() (*net.UnixConn, error) {
-	// In /tmp the directory could be another user's, with their daemon in
-	// it.
-	if _, err := os.Lstat(c.paths.Dir); err != nil {
-		return nil, err
-	}
-	if err := wire.EnsureDir(c.paths.Dir); err != nil {
-		return nil, err
-	}
-	nc, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: c.paths.Socket, Net: "unix"})
-	if err != nil {
-		return nil, err
-	}
-	if uid, err := wire.PeerUID(nc); err != nil || uid != os.Getuid() {
-		nc.Close()
-		return nil, fmt.Errorf("%s is served by another user (uid %d): %w", c.paths.Socket, uid, err)
-	}
-	return nc, nil
-}
-
-func noDaemon(err error) bool {
-	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
-}
-
 // start runs a daemon and dials it. Several clients may do this at once:
 // the lock file lets one daemon through, the others exit, and everyone ends
 // up connected to the one.
@@ -285,6 +260,9 @@ func (c *Client) start(ctx context.Context) (*net.UnixConn, error) {
 		return nil, err
 	}
 	defer log.Close()
+	// Not this program's working directory, which the daemon would pin: it
+	// may be a worktree that is later removed.
+	cmd.Dir = filepath.Dir(c.paths.DB)
 	// Its own session, so it outlives this program and its terminal. The
 	// log takes its output, a panic's trace included.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, log, log
@@ -309,11 +287,11 @@ func (c *Client) start(ctx context.Context) (*net.UnixConn, error) {
 			exited = nil // another daemon has the database; wait for it
 		case <-time.After(dialRetry):
 		}
-		nc, err := c.dial()
+		nc, err := wire.Dial(c.paths)
 		if err == nil {
 			return nc, nil
 		}
-		if !noDaemon(err) {
+		if !wire.NoDaemon(err) {
 			return nil, fmt.Errorf("connecting to the tend daemon: %w", err)
 		}
 	}

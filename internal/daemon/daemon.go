@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
@@ -112,6 +113,11 @@ func Run(ctx context.Context, opts Options) error {
 	if opts.peerUID == nil {
 		opts.peerUID = wire.PeerUID
 	}
+	// The lock lives beside the database, and the path has to resolve the
+	// same way before and after the database is created.
+	if err := os.MkdirAll(filepath.Dir(opts.DBPath), 0o755); err != nil {
+		return fmt.Errorf("creating db directory: %w", err)
+	}
 	paths, err := wire.PathsFor(opts.DBPath)
 	if err != nil {
 		return err
@@ -160,6 +166,7 @@ func Run(ctx context.Context, opts Options) error {
 	if err := os.Remove(paths.Socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("removing the old socket: %w", err)
 	}
+	_ = os.Remove(paths.OtherSocket)
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: paths.Socket, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", paths.Socket, err)
@@ -220,7 +227,7 @@ func takeLock(ctx context.Context, paths wire.Paths) (*os.File, error) {
 			f.Close()
 			return nil, fmt.Errorf("locking %s: %w", paths.Lock, err)
 		}
-		if c, err := net.Dial("unix", paths.Socket); err == nil {
+		if c, err := wire.Dial(paths); err == nil {
 			c.Close()
 			f.Close()
 			return nil, nil
