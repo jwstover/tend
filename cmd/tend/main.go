@@ -4,13 +4,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
 	"github.com/jwstover/tend/internal/cli"
+	"github.com/jwstover/tend/internal/daemon"
 	"github.com/jwstover/tend/internal/mcpserver"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/tui"
+	"github.com/jwstover/tend/internal/version"
 )
 
 func main() {
@@ -45,7 +48,25 @@ func main() {
 		}
 		return tui.Run(ctx, s, watcher, dbPath)
 	}
-	if err := cli.Execute(open, runTUI, openMCP, openWorkflow, openSchedule, openTask); err != nil {
+	runDaemon := func(ctx context.Context, dbPath string) error {
+		return daemon.Run(ctx, daemon.Options{
+			DBPath:  dbPath,
+			Version: version.String(),
+			Open: func(ctx context.Context, dbPath string) (daemon.ChangeWatcher, func() error, error) {
+				s, err := store.Open(ctx, dbPath)
+				if err != nil {
+					return nil, nil, err
+				}
+				w, err := s.Watch(ctx)
+				if err != nil {
+					s.Close()
+					return nil, nil, err
+				}
+				return w, func() error { return errors.Join(w.Close(), s.Close()) }, nil
+			},
+		})
+	}
+	if err := cli.Execute(open, runTUI, openMCP, openWorkflow, openSchedule, openTask, runDaemon); err != nil {
 		fmt.Fprintln(os.Stderr, "tend:", err)
 		os.Exit(1)
 	}

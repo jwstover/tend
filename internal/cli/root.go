@@ -52,12 +52,16 @@ type StoreFactory func(ctx context.Context, dbPath string) (Store, error)
 // until it exits. main wires it so cli never imports the tui package.
 type TUIRunner func(ctx context.Context, dbPath string) error
 
+// DaemonRunner serves the daemon of the database at dbPath until ctx ends or
+// a client stops it. main wires it, as with TUIRunner.
+type DaemonRunner func(ctx context.Context, dbPath string) error
+
 // Execute builds the command tree and runs it.
-func Execute(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, openWorkflow WorkflowStoreFactory, openSchedule ScheduleStoreFactory, openTask TaskStoreFactory) error {
-	return newRootCmd(open, runTUI, openMCP, openWorkflow, openSchedule, openTask).Execute()
+func Execute(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, openWorkflow WorkflowStoreFactory, openSchedule ScheduleStoreFactory, openTask TaskStoreFactory, runDaemon DaemonRunner) error {
+	return newRootCmd(open, runTUI, openMCP, openWorkflow, openSchedule, openTask, runDaemon).Execute()
 }
 
-func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, openWorkflow WorkflowStoreFactory, openSchedule ScheduleStoreFactory, openTask TaskStoreFactory) *cobra.Command {
+func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, openWorkflow WorkflowStoreFactory, openSchedule ScheduleStoreFactory, openTask TaskStoreFactory, runDaemon DaemonRunner) *cobra.Command {
 	var dbPath string
 
 	root := &cobra.Command{
@@ -95,6 +99,7 @@ func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, op
 	root.AddCommand(newAppendCmd(openTaskHere))
 	root.AddCommand(newBodyCmd(openTaskHere))
 	root.AddCommand(newSessionCmd(openTaskHere, func() string { return resolveDBPath(dbPath) }))
+	root.AddCommand(newDaemonCmd(runDaemon, func() string { return resolveDBPath(dbPath) }))
 	root.AddCommand(newAuthCmd())
 	root.AddCommand(newLsCmd(openHere))
 	root.AddCommand(newProjectsCmd(openHere))

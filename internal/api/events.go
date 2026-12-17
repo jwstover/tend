@@ -14,7 +14,8 @@ const (
 	EventHeartbeat       = "heartbeat"
 )
 
-// Seq goes up by one per event sent on a connection.
+// Seq goes up by one per event sent on a connection. A heartbeat is the
+// exception: it repeats the seq of the last event sent.
 //
 // SnapshotEvent is everything live, sent first after every subscribe.
 type SnapshotEvent struct {
