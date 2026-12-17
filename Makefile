@@ -13,6 +13,7 @@ lint:
 
 generate:
 	$(GOBIN)/sqlc generate
+	go run ./internal/api/openrpcgen
 
 install:
 	go install ./cmd/tend
