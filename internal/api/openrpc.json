@@ -801,6 +801,15 @@
           "answer": {
             "$ref": "#/components/schemas/ApprovalAnswer"
           },
+          "api_versions": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "daemon_version": {
+            "type": "string"
+          },
           "kind": {
             "type": "string",
             "enum": [

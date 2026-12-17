@@ -24,7 +24,13 @@ const Version = 1
 
 // Every frame on a connection is a 4-byte length, a 1-byte type and a
 // body. A JSON frame's body is a JSON-RPC 2.0 message; a stream frame's
-// is a 4-byte stream number followed by raw bytes.
+// is a 4-byte stream number followed by raw bytes. The length is
+// big-endian and counts the body only.
+//
+// A stream starts with no credit: the daemon sends nothing until the client
+// grants some with stream.credit. A stream frame with no bytes after the
+// number ends the stream; a stream cut off by a dropped connection never
+// gets one.
 const (
 	FrameJSON   byte = 0
 	FrameStream byte = 1

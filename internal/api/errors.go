@@ -33,4 +33,8 @@ type ErrorData struct {
 	Kind ErrorKind `json:"kind"`
 	// Answer is the winning answer, sent with already_answered.
 	Answer *ApprovalAnswer `json:"answer,omitempty"`
+	// DaemonVersion and APIVersions are sent when hello finds no API
+	// version in common.
+	DaemonVersion string `json:"daemon_version,omitempty"`
+	APIVersions   []int  `json:"api_versions,omitempty"`
 }
