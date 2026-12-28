@@ -143,14 +143,6 @@ func (f *fakeWorkflowStore) RetryRun(_ context.Context, id int64) error {
 	return nil
 }
 
-func (f *fakeWorkflowStore) SetRunTmuxSession(_ context.Context, id int64, name string) error {
-	if r := f.run(id); r != nil {
-		r.TmuxSession = name
-		return nil
-	}
-	return workflow.ErrRunNotFound
-}
-
 func (f *fakeWorkflowStore) GetWorkflow(_ context.Context, id int64) (workflow.Workflow, error) {
 	for _, wf := range f.workflows {
 		if wf.ID == id {

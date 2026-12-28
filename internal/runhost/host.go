@@ -66,8 +66,11 @@ type Host struct {
 	drivers  map[int64]*driver
 	cooldown map[int64]time.Time
 	steps    map[int64]int // step runs with a process being run or waited for
-	exited   chan struct{}
-	wg       sync.WaitGroup
+	// leftovers are the steps an earlier daemon left running, by run, until
+	// a sweep finds them unwanted and stops them.
+	leftovers map[int64][]runner.Leftover
+	exited    chan struct{}
+	wg        sync.WaitGroup
 
 	// What was last published, by id; the supervisor goroutine's alone.
 	sentRuns      map[int64]string
@@ -84,12 +87,20 @@ func New(exec Exec, log *slog.Logger) *Host {
 	return &Host{
 		exec: exec, log: log, tmux: tmuxRunner,
 		drivers: map[int64]*driver{}, cooldown: map[int64]time.Time{}, steps: map[int64]int{},
-		exited: make(chan struct{}, 1), sentRuns: map[int64]string{}, sentApprovals: map[int64]string{},
+		leftovers: map[int64][]runner.Leftover{},
+		exited:    make(chan struct{}, 1), sentRuns: map[int64]string{}, sentApprovals: map[int64]string{},
 	}
 }
 
-// Attach gives the host its database.
-func (h *Host) Attach(s Store) { h.store = s }
+// Attach gives the host its database, which its Exec must know by then. It
+// also looks for steps an earlier daemon left running, so that they count as
+// driven before the first request is answered.
+func (h *Host) Attach(s Store) {
+	h.store = s
+	for _, l := range h.exec.Leftovers() {
+		h.leftovers[l.RunID] = append(h.leftovers[l.RunID], l)
+	}
+}
 
 // tmuxRunner asks tmux whether a runner from before the daemon is hosting
 // the run. A run that records a session is taken to be alive when tmux
@@ -105,10 +116,12 @@ func tmuxRunner(run workflow.Run) bool {
 	return agent.HasSession(agent.RunnerSessionName(run.ID), conf)
 }
 
+// driving reports that a process may be working on the run: it has a driver,
+// or a step an earlier daemon left running.
 func (h *Host) driving(id int64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.drivers[id] != nil
+	return h.drivers[id] != nil || len(h.leftovers[id]) > 0
 }
 
 func (h *Host) executing(stepRunID int64) bool {
@@ -125,10 +138,10 @@ func (h *Host) Work(ctx context.Context, bus daemon.Bus) {
 		cancel(runner.ErrDetach)
 		h.wg.Wait()
 	}()
-	h.stopLeftovers(ctx)
 	tick := time.NewTicker(reconcileEvery)
 	defer tick.Stop()
 	for ctx.Err() == nil {
+		h.stopLeftovers(ctx)
 		h.reconcile(ctx, base)
 		h.publish(ctx, bus)
 		select {
@@ -141,21 +154,59 @@ func (h *Host) Work(ctx context.Context, bus daemon.Bus) {
 	}
 }
 
-// stopLeftovers stops the steps of runs that were paused or ended while no
-// daemon was there to stop them.
+// stopLeftovers stops the steps an earlier daemon left running whose runs
+// have been paused or have ended, before this daemon started or since: no
+// driver is started for such a run. A run that goes on has one, which waits
+// for the step itself.
 func (h *Host) stopLeftovers(ctx context.Context) {
-	for _, l := range h.exec.Leftovers() {
-		run, err := h.store.GetRun(ctx, l.RunID)
+	h.mu.Lock()
+	var ids []int64
+	for id := range h.leftovers {
+		if h.drivers[id] == nil {
+			ids = append(ids, id)
+		}
+	}
+	h.mu.Unlock()
+	for _, id := range ids {
+		run, err := h.store.GetRun(ctx, id)
 		switch {
 		case errors.Is(err, workflow.ErrRunNotFound):
 		case err != nil:
-			h.log.Error("looking for leftover steps", "run", l.RunID, "err", err)
+			if ctx.Err() == nil {
+				h.log.Error("looking for leftover steps", "run", id, "err", err)
+			}
 			continue
 		case run.State != workflow.RunPaused && !run.State.Terminal():
 			continue
 		}
-		h.log.Info("stopping a step nothing wants", "run", l.RunID, "step_run", l.StepRunID)
-		h.exec.Stop(l.LogPath)
+		h.stopLeftover(id)
+	}
+}
+
+// stopLeftover stops what is left of a run's steps. It stands in for the
+// run's driver meanwhile, so that a resume waits until they are gone.
+func (h *Host) stopLeftover(runID int64) {
+	h.mu.Lock()
+	h.drivers[runID] = &driver{wake: make(chan struct{}, 1)}
+	left := h.leftovers[runID]
+	h.mu.Unlock()
+	h.wg.Go(func() {
+		for _, l := range left {
+			h.log.Info("stopping a step nothing wants", "run", runID, "step_run", l.StepRunID)
+			h.exec.Stop(l.LogPath)
+		}
+		h.mu.Lock()
+		delete(h.leftovers, runID)
+		delete(h.drivers, runID)
+		h.mu.Unlock()
+		h.signalExited()
+	})
+}
+
+func (h *Host) signalExited() {
+	select {
+	case h.exited <- struct{}{}:
+	default:
 	}
 }
 
@@ -223,12 +274,9 @@ func (h *Host) drive(base context.Context, runID int64, takeover bool) {
 				h.cooldown[runID] = time.Now().Add(retryAfter)
 			}
 			h.mu.Unlock()
-			select {
-			case h.exited <- struct{}{}:
-			default:
-			}
+			h.signalExited()
 		}()
-		r := &runner.Runner{Store: h.store, Exec: tracked{h}, Log: log, Wake: d.wake}
+		r := &runner.Runner{Store: h.store, Exec: tracked{h}, Log: log, Wake: d.wake, KeepPaused: true}
 		err = r.Run(base, runID, takeover)
 		if err != nil && base.Err() == nil {
 			h.log.Info("a run stopped", "run", runID, "err", err)

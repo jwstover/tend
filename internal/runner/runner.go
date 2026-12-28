@@ -65,7 +65,6 @@ type Store interface {
 	ClaimRun(ctx context.Context, id int64) (bool, error)
 	SetRunState(ctx context.Context, id int64, st workflow.RunState) error
 	FailRun(ctx context.Context, id int64, reason string) error
-	SetRunTmuxSession(ctx context.Context, id int64, name string) error
 
 	GetWorkflow(ctx context.Context, id int64) (workflow.Workflow, error)
 	ListSteps(ctx context.Context, workflowID int64) ([]workflow.Step, error)
@@ -147,6 +146,10 @@ type Runner struct {
 	// Wake, when set, makes a wait look at the database at once rather
 	// than at the next poll.
 	Wake <-chan struct{}
+	// KeepPaused makes a takeover leave a run alone that is no longer
+	// running or waiting_review, as when it was paused just before. Without
+	// it a takeover claims a paused run.
+	KeepPaused bool
 }
 
 // DefaultPoll is how often the runner checks for a pause, cancel or gate
@@ -188,6 +191,9 @@ var errInterrupted = errors.New("run interrupted")
 // exactly as it was, so a resume picks it up.
 func (r *Runner) Run(ctx context.Context, runID int64, takeover bool) error {
 	run, retryReason, err := r.claim(ctx, runID, takeover)
+	if errors.Is(err, errInterrupted) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -267,9 +273,11 @@ func (r *Runner) claim(ctx context.Context, runID int64, takeover bool) (workflo
 	if before.State.Terminal() {
 		retryReason = ""
 	}
-	ok, err := r.Store.ClaimRun(ctx, runID)
-	if err != nil {
-		return workflow.Run{}, "", err
+	ok := false
+	if !takeover || !r.KeepPaused {
+		if ok, err = r.Store.ClaimRun(ctx, runID); err != nil {
+			return workflow.Run{}, "", err
+		}
 	}
 	run, err := r.Store.GetRun(ctx, runID)
 	if err != nil {
@@ -277,6 +285,10 @@ func (r *Runner) claim(ctx context.Context, runID int64, takeover bool) (workflo
 	}
 	if ok {
 		return run, retryReason, nil
+	}
+	if takeover && r.KeepPaused && run.State != workflow.RunRunning && run.State != workflow.RunWaitingReview {
+		r.logf("run %d: %s; not taking it over", run.ID, run.State)
+		return workflow.Run{}, "", errInterrupted
 	}
 	if run.State.Terminal() {
 		return workflow.Run{}, "", fmt.Errorf("run %d: %w", runID, workflow.ErrRunEnded)
@@ -800,8 +812,12 @@ func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, ste
 // on its step run (Store.FinishStepRun via the TUI or CLI), then takes the
 // run back to running. A pause or cancel while waiting stops the wait.
 func (r *Runner) waitGate(ctx context.Context, run workflow.Run, step workflow.Step, sr workflow.StepRun) (workflow.StepRun, error) {
-	if err := r.Store.SetRunState(ctx, run.ID, workflow.RunWaitingReview); err != nil {
-		return workflow.StepRun{}, err
+	// A run taken over at its gate is waiting already, and writing that
+	// again could undo a pause that has just landed.
+	if run.State != workflow.RunWaitingReview {
+		if err := r.Store.SetRunState(ctx, run.ID, workflow.RunWaitingReview); err != nil {
+			return workflow.StepRun{}, err
+		}
 	}
 	r.logf("run %d: gate %q is waiting for review", run.ID, step.Name)
 	ticker := time.NewTicker(r.poll())
