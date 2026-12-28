@@ -276,7 +276,7 @@ func (h *Host) drive(base context.Context, runID int64, takeover bool) {
 			h.mu.Unlock()
 			h.signalExited()
 		}()
-		r := &runner.Runner{Store: h.store, Exec: tracked{h}, Log: log, Wake: d.wake, KeepPaused: true}
+		r := &runner.Runner{Store: h.store, Exec: tracked{h}, Log: log, Wake: d.wake, KeepPaused: true, Telemetry: true}
 		err = r.Run(base, runID, takeover)
 		if err != nil && base.Err() == nil {
 			h.log.Info("a run stopped", "run", runID, "err", err)

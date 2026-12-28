@@ -38,6 +38,12 @@
 //     wrong (workflow.RetryPrompt) instead of being settled from the log
 //     it already failed on, and the step run picks up the model and
 //     permission mode its step has now.
+//  8. With Runner.Telemetry, once the run is claimed the runner hosts a
+//     localhost OTLP/HTTP-JSON receiver (internal/telemetry) until Run
+//     returns, and every agent step's claude exports to it with the step
+//     run id in the URL (tend task #31). Enrichment only: events land in
+//     workflow_step_run_events, any failure is logged and never fails a
+//     step, and the result-event usage stays the source of truth.
 //
 // Everything that shells out goes through Exec, so the transition logic
 // is tested against a fake without claude on the machine.
@@ -50,10 +56,13 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/telemetry"
+	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -81,6 +90,8 @@ type Store interface {
 	SetStepRunLogPath(ctx context.Context, id int64, path string) error
 	SetStepRunSession(ctx context.Context, id int64, externalID string) error
 	SetStepRunSettings(ctx context.Context, id int64, model, permissionMode, advisorModel string) error
+	SetStepRunUsage(ctx context.Context, id int64, t usage.Tokens) error
+	AddStepRunEvents(ctx context.Context, stepRunID int64, evs []workflow.StepEvent) error
 
 	CreateStepRunSession(ctx context.Context, stepRunID, taskID int64, externalID, cwd, label, tmuxSession string) (task.Session, error)
 	SetSessionStatus(ctx context.Context, externalID string, status task.SessionStatus) error
@@ -99,6 +110,9 @@ type StepExec struct {
 	Resume  bool
 	// Nudged marks the one follow-up turn for a step that did not hand off.
 	Nudged bool
+	// Telemetry is where the step's claude exports OpenTelemetry; zero
+	// when the runner has no receiver.
+	Telemetry agent.TelemetryEndpoints
 }
 
 // Recoverer is an Exec whose step processes can outlive the runner that
@@ -150,6 +164,13 @@ type Runner struct {
 	// running or waiting_review, as when it was paused just before. Without
 	// it a takeover claims a paused run.
 	KeepPaused bool
+	// Telemetry starts an OTLP receiver for the life of the run and points
+	// every agent step's claude at it (tend task #31). Off in tests unless
+	// one opts in; the daemon and the CLI's `run` command turn it on.
+	Telemetry bool
+
+	rcv   *telemetry.Receiver
+	logMu sync.Mutex
 }
 
 // DefaultPoll is how often the runner checks for a pause, cancel or gate
@@ -196,6 +217,22 @@ func (r *Runner) Run(ctx context.Context, runID int64, takeover bool) error {
 	}
 	if err != nil {
 		return err
+	}
+	if r.Telemetry {
+		if rcv, err := telemetry.Listen(r.sink(run.ID)); err != nil {
+			r.logf("run %d: telemetry off: %v", run.ID, err)
+		} else {
+			r.rcv = rcv
+			defer func() {
+				// Not ctx: it may already be cancelled when the runner is
+				// killed, and an export in flight should finish storing.
+				sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = rcv.Close(sctx)
+				r.rcv = nil
+			}()
+			r.logf("run %d: receiving step telemetry on %s", run.ID, rcv.Addr())
+		}
 	}
 	wf, err := r.Store.GetWorkflow(ctx, run.WorkflowID)
 	if err != nil {
@@ -604,7 +641,7 @@ func (r *Runner) resumeStep(ctx context.Context, run workflow.Run, tk task.Task,
 func (r *Runner) recover(ctx context.Context, run workflow.Run, sr workflow.StepRun) (Recovery, error) {
 	rec, ok := r.Exec.(Recoverer)
 	if !ok {
-		return Recovery{}, nil
+		return Recovery{}, r.recordUsage(ctx, sr)
 	}
 	stepCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -625,7 +662,38 @@ func (r *Runner) recover(ctx context.Context, run workflow.Run, sr workflow.Step
 	if ctx.Err() != nil {
 		return Recovery{}, ctx.Err()
 	}
-	return got, err
+	if err != nil {
+		return got, err
+	}
+	return got, r.recordUsage(ctx, sr)
+}
+
+// recordUsage sets the step run's token total from its log, which holds the
+// result of every claude process that ran the step. It is called whenever an
+// attempt has ended, by whichever runner sees that, and more than once does
+// no harm. A log that cannot be read leaves the total as it was.
+func (r *Runner) recordUsage(ctx context.Context, sr workflow.StepRun) error {
+	if sr.LogPath == "" {
+		return nil
+	}
+	f, err := os.Open(sr.LogPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	u, err := usage.ParseStepLog(f)
+	if err != nil {
+		r.logf("step run %d: token usage not recorded: %v", sr.ID, err)
+		return nil
+	}
+	t := usage.Tokens{
+		Input: u.InputTokens, Output: u.OutputTokens,
+		CacheCreation: u.CacheCreationTokens, CacheRead: u.CacheReadTokens,
+	}
+	if t.IsZero() {
+		return nil
+	}
+	return r.Store.SetStepRunUsage(ctx, sr.ID, t)
 }
 
 // refreshSettings brings a step run's model, permission mode and advisor
@@ -712,7 +780,11 @@ func (r *Runner) execStep(ctx context.Context, run workflow.Run, tk task.Task, s
 	// effort, like the 'ended' written after the process for the same
 	// reason: a hook (Stop, SessionEnd) landing later overwrites it.
 	_ = r.Store.SetSessionStatus(ctx, sr.SessionExternalID, task.SessionWorking)
-	res, runErr := r.Exec.Run(stepCtx, StepExec{Run: run, StepRun: sr, TaskID: tk.ID, Prompt: prompt, Resume: resume, Nudged: nudged})
+	req := StepExec{Run: run, StepRun: sr, TaskID: tk.ID, Prompt: prompt, Resume: resume, Nudged: nudged}
+	if r.rcv != nil {
+		req.Telemetry = agent.TelemetryEndpoints{Logs: r.rcv.LogsEndpoint(sr.ID), Metrics: r.rcv.MetricsEndpoint(sr.ID)}
+	}
+	res, runErr := r.Exec.Run(stepCtx, req)
 	cancel()
 	// Best effort: the SessionEnd hook normally did this already, but a
 	// killed step may not have got that far.
@@ -726,6 +798,9 @@ func (r *Runner) execStep(ctx context.Context, run workflow.Run, tk task.Task, s
 	}
 	if ctx.Err() != nil {
 		return workflow.StepRun{}, ctx.Err()
+	}
+	if err := r.recordUsage(ctx, sr); err != nil {
+		return workflow.StepRun{}, err
 	}
 	return r.settle(ctx, run, tk, step, sr, res, runErr, nudged)
 }
@@ -967,6 +1042,8 @@ func (r *Runner) logf(format string, args ...any) {
 	if r.Log == nil {
 		return
 	}
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
 	fmt.Fprintf(r.Log, time.Now().Format("15:04:05")+" "+format+"\n", args...)
 }
 

@@ -10,6 +10,60 @@ import (
 	"database/sql"
 )
 
+const addStepRunEvent = `-- name: AddStepRunEvent :exec
+INSERT INTO workflow_step_run_events (
+  step_run_id, name, session_id, model, query_source, agent_name, skill_name,
+  mcp_server_name, input_tokens, output_tokens, cache_read_tokens,
+  cache_creation_tokens, cost_usd, duration_ms, status_code, attributes,
+  occurred_at, received_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`
+
+type AddStepRunEventParams struct {
+	StepRunID           int64
+	Name                string
+	SessionID           string
+	Model               string
+	QuerySource         string
+	AgentName           string
+	SkillName           string
+	McpServerName       string
+	InputTokens         int64
+	OutputTokens        int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	CostUsd             float64
+	DurationMs          int64
+	StatusCode          int64
+	Attributes          string
+	OccurredAt          string
+	ReceivedAt          string
+}
+
+func (q *Queries) AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams) error {
+	_, err := q.db.ExecContext(ctx, addStepRunEvent,
+		arg.StepRunID,
+		arg.Name,
+		arg.SessionID,
+		arg.Model,
+		arg.QuerySource,
+		arg.AgentName,
+		arg.SkillName,
+		arg.McpServerName,
+		arg.InputTokens,
+		arg.OutputTokens,
+		arg.CacheReadTokens,
+		arg.CacheCreationTokens,
+		arg.CostUsd,
+		arg.DurationMs,
+		arg.StatusCode,
+		arg.Attributes,
+		arg.OccurredAt,
+		arg.ReceivedAt,
+	)
+	return err
+}
+
 const claimRun = `-- name: ClaimRun :execrows
 UPDATE workflow_runs
 SET state = 'running',
@@ -159,7 +213,7 @@ VALUES (
   ?9,
   ?10
 )
-RETURNING id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model
+RETURNING id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
 `
 
 type CreateStepRunParams struct {
@@ -210,6 +264,10 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		&i.Feedback,
 		&i.SystemPrompt,
 		&i.AdvisorModel,
+		&i.InputTokens,
+		&i.OutputTokens,
+		&i.CacheCreationTokens,
+		&i.CacheReadTokens,
 	)
 	return i, err
 }
@@ -369,7 +427,7 @@ func (q *Queries) GetStep(ctx context.Context, id int64) (WorkflowStep, error) {
 }
 
 const getStepRun = `-- name: GetStepRun :one
-SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model
+SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
 FROM workflow_step_runs
 WHERE id = ?
 `
@@ -395,6 +453,10 @@ func (q *Queries) GetStepRun(ctx context.Context, id int64) (WorkflowStepRun, er
 		&i.Feedback,
 		&i.SystemPrompt,
 		&i.AdvisorModel,
+		&i.InputTokens,
+		&i.OutputTokens,
+		&i.CacheCreationTokens,
+		&i.CacheReadTokens,
 	)
 	return i, err
 }
@@ -700,8 +762,57 @@ func (q *Queries) ListRunsForTask(ctx context.Context, taskID int64) ([]Workflow
 	return items, nil
 }
 
+const listStepRunEvents = `-- name: ListStepRunEvents :many
+SELECT id, step_run_id, name, session_id, model, query_source, agent_name, skill_name, mcp_server_name, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms, status_code, attributes, occurred_at, received_at FROM workflow_step_run_events
+WHERE step_run_id = ?
+ORDER BY occurred_at, id
+`
+
+func (q *Queries) ListStepRunEvents(ctx context.Context, stepRunID int64) ([]WorkflowStepRunEvent, error) {
+	rows, err := q.db.QueryContext(ctx, listStepRunEvents, stepRunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkflowStepRunEvent{}
+	for rows.Next() {
+		var i WorkflowStepRunEvent
+		if err := rows.Scan(
+			&i.ID,
+			&i.StepRunID,
+			&i.Name,
+			&i.SessionID,
+			&i.Model,
+			&i.QuerySource,
+			&i.AgentName,
+			&i.SkillName,
+			&i.McpServerName,
+			&i.InputTokens,
+			&i.OutputTokens,
+			&i.CacheReadTokens,
+			&i.CacheCreationTokens,
+			&i.CostUsd,
+			&i.DurationMs,
+			&i.StatusCode,
+			&i.Attributes,
+			&i.OccurredAt,
+			&i.ReceivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStepRunsForRun = `-- name: ListStepRunsForRun :many
-SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model
+SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
 FROM workflow_step_runs
 WHERE run_id = ?
 ORDER BY started_at, id
@@ -734,6 +845,10 @@ func (q *Queries) ListStepRunsForRun(ctx context.Context, runID int64) ([]Workfl
 			&i.Feedback,
 			&i.SystemPrompt,
 			&i.AdvisorModel,
+			&i.InputTokens,
+			&i.OutputTokens,
+			&i.CacheCreationTokens,
+			&i.CacheReadTokens,
 		); err != nil {
 			return nil, err
 		}
@@ -1101,6 +1216,37 @@ func (q *Queries) SetStepRunSettings(ctx context.Context, arg SetStepRunSettings
 		arg.Model,
 		arg.PermissionMode,
 		arg.AdvisorModel,
+		arg.ID,
+	)
+	return err
+}
+
+const setStepRunUsage = `-- name: SetStepRunUsage :exec
+UPDATE workflow_step_runs
+SET input_tokens          = ?1,
+    output_tokens         = ?2,
+    cache_creation_tokens = ?3,
+    cache_read_tokens     = ?4
+WHERE id = ?5
+`
+
+type SetStepRunUsageParams struct {
+	InputTokens         int64
+	OutputTokens        int64
+	CacheCreationTokens int64
+	CacheReadTokens     int64
+	ID                  int64
+}
+
+// The step run's total over every claude process that ran it, tallied from
+// its log (usage.ParseStepLog). A total and not an increment: a daemon that
+// restarts can come upon the same result again, and must not count it twice.
+func (q *Queries) SetStepRunUsage(ctx context.Context, arg SetStepRunUsageParams) error {
+	_, err := q.db.ExecContext(ctx, setStepRunUsage,
+		arg.InputTokens,
+		arg.OutputTokens,
+		arg.CacheCreationTokens,
+		arg.CacheReadTokens,
 		arg.ID,
 	)
 	return err

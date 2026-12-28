@@ -188,21 +188,47 @@ type WorkflowStep struct {
 }
 
 type WorkflowStepRun struct {
-	ID                int64
-	RunID             int64
-	StepID            int64
-	Iteration         int64
-	SessionExternalID string
-	PromptRendered    string
-	Model             string
-	PermissionMode    string
-	Input             string
-	Outcome           string
-	Deliverable       string
-	LogPath           string
-	StartedAt         string
-	EndedAt           sql.NullString
-	Feedback          string
-	SystemPrompt      string
-	AdvisorModel      string
+	ID                  int64
+	RunID               int64
+	StepID              int64
+	Iteration           int64
+	SessionExternalID   string
+	PromptRendered      string
+	Model               string
+	PermissionMode      string
+	Input               string
+	Outcome             string
+	Deliverable         string
+	LogPath             string
+	StartedAt           string
+	EndedAt             sql.NullString
+	Feedback            string
+	SystemPrompt        string
+	AdvisorModel        string
+	InputTokens         int64
+	OutputTokens        int64
+	CacheCreationTokens int64
+	CacheReadTokens     int64
+}
+
+type WorkflowStepRunEvent struct {
+	ID                  int64
+	StepRunID           int64
+	Name                string
+	SessionID           string
+	Model               string
+	QuerySource         string
+	AgentName           string
+	SkillName           string
+	McpServerName       string
+	InputTokens         int64
+	OutputTokens        int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	CostUsd             float64
+	DurationMs          int64
+	StatusCode          int64
+	Attributes          string
+	OccurredAt          string
+	ReceivedAt          string
 }

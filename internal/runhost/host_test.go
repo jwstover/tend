@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,6 +88,7 @@ if [ "$mode" = resume ] && [ ! -e "$FAKE_CALLS.sessions/$sid" ]; then
   exit 1
 fi
 : > "$FAKE_CALLS.sessions/$sid"
+echo "$OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" >> "$FAKE_CALLS.otel"
 echo "$mode $sid $prompt" >> "$FAKE_CALLS"
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
 n=$(printf '%s' "$prompt" | sed -n 's/.*SLEEP=\([0-9]*\).*/\1/p')
@@ -94,7 +96,7 @@ n=$(printf '%s' "$prompt" | sed -n 's/.*SLEEP=\([0-9]*\).*/\1/p')
 echo "end $sid" >> "$FAKE_CALLS"
 err=false
 case "$mode $prompt" in start*FAIL*) err=true ;; esac
-echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":$err,\"result\":\"ok\",\"session_id\":\"$sid\"}"
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":$err,\"result\":\"ok\",\"session_id\":\"$sid\",\"usage\":{\"input_tokens\":1,\"output_tokens\":10}}"
 `
 
 type env struct {
@@ -332,8 +334,22 @@ func (e *env) want(invocations ...string) {
 	}
 }
 
+// wantUsage checks that every step run's tokens cover each result in its log
+// once, however many daemons saw it.
+func (e *env) wantUsage(id int64) {
+	e.t.Helper()
+	for _, sr := range e.stepRuns(id) {
+		b, _ := os.ReadFile(sr.LogPath)
+		n := int64(strings.Count(string(b), `"input_tokens":1,`))
+		if sr.Usage.Input != n || sr.Usage.Output != 10*n {
+			e.t.Errorf("step run %d: usage = %+v after %d results", sr.ID, sr.Usage, n)
+		}
+	}
+}
+
 func (e *env) wantStepRuns(id int64, n int) {
 	e.t.Helper()
+	e.wantUsage(id)
 	if got := len(e.stepRuns(id)); got != n {
 		e.t.Errorf("step runs = %d, want %d", got, n)
 	}
@@ -352,6 +368,32 @@ func (e *env) resumed(before, after []string) []string {
 		out = append(out, "resume The")
 	}
 	return append(out, after...)
+}
+
+// Steps the daemon runs report to its telemetry receiver, whatever the
+// daemon's own environment says.
+func TestStepTelemetryReachesTheDatabase(t *testing.T) {
+	each(t, func(t *testing.T, e *env) {
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://127.0.0.1:1/elsewhere")
+		e.start()
+		id := e.run(slowA)
+		e.called(1)
+		b, err := os.ReadFile(e.calls + ".otel")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.Post(strings.TrimSpace(string(b)), "application/json", strings.NewReader(
+			`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"attributes":[{"key":"event.name","value":{"stringValue":"api_request"}}]}]}]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		evs, err := e.s.ListStepRunEvents(e.ctx, e.stepRuns(id)[0].ID)
+		if err != nil || len(evs) != 1 || evs[0].Name != "api_request" {
+			t.Errorf("POST = %s; events = %+v, %v", resp.Status, evs, err)
+		}
+		e.state(id, workflow.RunDone)
+	})
 }
 
 func TestKillDuringStep(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -1267,6 +1268,73 @@ func TestRunNudgesOnceForMissingHandoff(t *testing.T) {
 	}
 	if !strings.Contains(f.log.String(), "asked once to hand off") {
 		t.Errorf("runner log should record the nudge:\n%s", f.log)
+	}
+}
+
+// A nudge runs a second claude process against the same step run, so the
+// step's total must cover both (tend task #28). Taking the run over again
+// must not count them twice.
+func TestRunRecordsStepUsage(t *testing.T) {
+	f := newFixture(t)
+	f.step("implement", workflow.StepAgent)
+	f.step("review", workflow.StepAgent)
+	f.step("ship", workflow.StepAgent)
+	f.edge("implement", "done", "review", nil)
+	f.edge("review", "approve", "ship", nil)
+	f.edge("review", "reject", "implement", nil)
+	firstUsage := usage.Tokens{Input: 5, Output: 50, CacheCreation: 100, CacheRead: 1000}
+	nudgeUsage := usage.Tokens{Input: 2, Output: 20, CacheCreation: 0, CacheRead: 400}
+	f.exec.handle = func(_ context.Context, req StepExec) (agent.HeadlessResult, error) {
+		if req.StepRun.StepID != f.steps["review"].ID {
+			return success("ok"), nil
+		}
+		if !req.Resume {
+			logUsage(t, req.StepRun.LogPath, firstUsage)
+			return success("LGTM, approving."), nil
+		}
+		if err := f.s.FinishStepRun(f.ctx, req.StepRun.ID, "approve", "LGTM"); err != nil {
+			t.Errorf("FinishStepRun from the nudged agent: %v", err)
+		}
+		logUsage(t, req.StepRun.LogPath, nudgeUsage)
+		return success("Called finish_step."), nil
+	}
+	run := f.run()
+
+	if err := f.runner().Run(f.ctx, run.ID, false); err != nil {
+		t.Fatalf("Run: %v\n%s", err, f.log)
+	}
+	srs := f.stepRuns(run.ID)
+	if len(srs) != 3 {
+		t.Fatalf("step runs = %+v, want implement, review, ship", srs)
+	}
+	review := srs[1]
+	want := firstUsage.Add(nudgeUsage)
+	if review.Usage != want {
+		t.Errorf("review step run Usage = %+v, want the first attempt plus the nudge's, %+v", review.Usage, want)
+	}
+	r := f.runner()
+	if err := r.recordUsage(f.ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.stepRuns(run.ID)[1].Usage; got != want {
+		t.Errorf("Usage recorded again = %+v, want it unchanged, %+v", got, want)
+	}
+}
+
+// logUsage appends a claude process's result event to a step's log.
+func logUsage(t *testing.T, path string, u usage.Tokens) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintf(f, `{"type":"result","usage":{"input_tokens":%d,"output_tokens":%d,"cache_creation_input_tokens":%d,"cache_read_input_tokens":%d}}`+"\n",
+		u.Input, u.Output, u.CacheCreation, u.CacheRead); err != nil {
+		t.Fatal(err)
 	}
 }
 

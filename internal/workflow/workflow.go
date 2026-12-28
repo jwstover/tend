@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jwstover/tend/internal/usage"
 )
 
 // ErrEmptyName is returned when a workflow or step name is blank.
@@ -217,7 +219,11 @@ type Run struct {
 // Finished.
 // SessionExternalID is the claude --session-id of the agent session that
 // ran the step, "" for a gate. LogPath is the step's stream-json log
-// file, "" if none was written.
+// file, "" if none was written. Usage is what the step cost, summed
+// across every claude process that ran it; zero for a gate and for rows
+// written before it was recorded. Ephemeral5m and Ephemeral1h are always
+// zero here: the result event reports one cache-creation total and the
+// row stores the four counts claude gives, not the TTL split.
 type StepRun struct {
 	ID                int64
 	RunID             int64
@@ -234,8 +240,30 @@ type StepRun struct {
 	Outcome           string
 	Deliverable       string
 	LogPath           string
+	Usage             usage.Tokens
 	StartedAt         time.Time
 	EndedAt           *time.Time
+}
+
+// StepEvent is one OpenTelemetry event claude exported while running a
+// step run (tend task #31) -- enrichment beside StepRun.Usage, which
+// stays the source of truth. Forward-only and lossy: a step that exits
+// before its exporter flushes has fewer (or no) events.
+type StepEvent struct {
+	ID, StepRunID int64
+	// Name is "api_request", "api_error", "tool_result", "session.count", ...
+	Name      string
+	SessionID string
+	Model     string
+	// QuerySource is main / subagent / auxiliary.
+	QuerySource                         string
+	AgentName, SkillName, MCPServerName string
+	Tokens                              usage.Tokens // Input/Output/CacheRead/CacheCreation only
+	CostUSD                             float64
+	DurationMS                          int64
+	StatusCode                          int64             // api_error; 0 when absent
+	Attributes                          map[string]string // every attribute, for what is not promoted
+	OccurredAt, ReceivedAt              time.Time
 }
 
 // Finished reports whether the step run has handed off an outcome.

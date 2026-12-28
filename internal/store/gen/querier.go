@@ -13,6 +13,7 @@ type Querier interface {
 	// OR IGNORE so recording a dependency that already exists is a no-op
 	// rather than a constraint error: SetDependencies re-adds the survivors.
 	AddDependency(ctx context.Context, arg AddDependencyParams) error
+	AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams) error
 	AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams) (int64, error)
 	// Appends text as a new paragraph: an empty body just becomes the text,
 	// otherwise trailing whitespace is trimmed and a blank line separates the
@@ -195,6 +196,7 @@ type Querier interface {
 	// were launched under tmux at all, and not ones already known to have
 	// ended (a session that already reported ended has nothing to poll).
 	ListSessionsWithTmux(ctx context.Context) ([]AgentSession, error)
+	ListStepRunEvents(ctx context.Context, stepRunID int64) ([]WorkflowStepRunEvent, error)
 	ListStepRunsForRun(ctx context.Context, runID int64) ([]WorkflowStepRun, error)
 	ListSteps(ctx context.Context, workflowID int64) ([]WorkflowStep, error)
 	ListTags(ctx context.Context) ([]Tag, error)
@@ -299,6 +301,10 @@ type Querier interface {
 	// has now, so fixing the step is enough to make the retry differ from the
 	// failure.
 	SetStepRunSettings(ctx context.Context, arg SetStepRunSettingsParams) error
+	// The step run's total over every claude process that ran it, tallied from
+	// its log (usage.ParseStepLog). A total and not an increment: a daemon that
+	// restarts can come upon the same result again, and must not count it twice.
+	SetStepRunUsage(ctx context.Context, arg SetStepRunUsageParams) error
 	SetStepSortOrder(ctx context.Context, arg SetStepSortOrderParams) error
 	SetTaskBody(ctx context.Context, arg SetTaskBodyParams) error
 	// Replaces the body only while it is still the one the caller read, so a

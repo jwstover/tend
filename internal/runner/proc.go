@@ -160,7 +160,7 @@ func (e ProcExec) Run(ctx context.Context, req StepExec) (agent.HeadlessResult, 
 	// Not ctx: stopping the process is stop's job, and a detaching daemon
 	// must not have exec kill it.
 	c := build(context.Background(), req.Run.Cwd, req.StepRun.SessionExternalID, mcpPath, hooksPath, opts)
-	c.Env = stepEnv(os.Environ(), e.DBPath)
+	c.Env = append(stepEnv(os.Environ(), e.DBPath), req.Telemetry.Env()...)
 	if unit.Available() {
 		a.Unit = unit.Name(fmt.Sprintf("step-%s-%d", unit.Key(e.DBPath), req.StepRun.ID))
 		if c, err = unit.Wrap(c, a.Unit); err != nil {

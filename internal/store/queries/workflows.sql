@@ -319,3 +319,27 @@ WHERE id = ? AND state IN ('pending', 'paused', 'running', 'waiting_review');
 
 -- name: ListRuns :many
 SELECT * FROM workflow_runs ORDER BY started_at DESC, id DESC;
+
+-- name: SetStepRunUsage :exec
+-- The step run's total over every claude process that ran it, tallied from
+-- its log (usage.ParseStepLog). A total and not an increment: a daemon that
+-- restarts can come upon the same result again, and must not count it twice.
+UPDATE workflow_step_runs
+SET input_tokens          = sqlc.arg(input_tokens),
+    output_tokens         = sqlc.arg(output_tokens),
+    cache_creation_tokens = sqlc.arg(cache_creation_tokens),
+    cache_read_tokens     = sqlc.arg(cache_read_tokens)
+WHERE id = sqlc.arg(id);
+
+-- name: AddStepRunEvent :exec
+INSERT INTO workflow_step_run_events (
+  step_run_id, name, session_id, model, query_source, agent_name, skill_name,
+  mcp_server_name, input_tokens, output_tokens, cache_read_tokens,
+  cache_creation_tokens, cost_usd, duration_ms, status_code, attributes,
+  occurred_at, received_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- name: ListStepRunEvents :many
+SELECT * FROM workflow_step_run_events
+WHERE step_run_id = ?
+ORDER BY occurred_at, id;

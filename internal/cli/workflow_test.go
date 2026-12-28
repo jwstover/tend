@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -346,6 +347,16 @@ func (f *fakeWorkflowStore) SetStepRunSettings(_ context.Context, id int64, mode
 	for i := range f.stepRuns {
 		if f.stepRuns[i].ID == id {
 			f.stepRuns[i].Model, f.stepRuns[i].PermissionMode, f.stepRuns[i].AdvisorModel = model, permissionMode, advisorModel
+			return nil
+		}
+	}
+	return workflow.ErrStepRunNotFound
+}
+
+func (f *fakeWorkflowStore) SetStepRunUsage(_ context.Context, id int64, t usage.Tokens) error {
+	for i := range f.stepRuns {
+		if f.stepRuns[i].ID == id {
+			f.stepRuns[i].Usage = f.stepRuns[i].Usage.Add(t)
 			return nil
 		}
 	}
@@ -1095,4 +1106,8 @@ func TestWorkflowSecondAnswerIsToldTheFirst(t *testing.T) {
 			t.Errorf("err = %v, want the first answer", err)
 		}
 	})
+}
+
+func (f *fakeWorkflowStore) AddStepRunEvents(context.Context, int64, []workflow.StepEvent) error {
+	return nil
 }
