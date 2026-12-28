@@ -7,8 +7,8 @@ the user.
 
 Tested 2026-12-16 on Linux: claude 2.1.348 (haiku),
 `@agentclientprotocol/claude-agent-acp` 0.118.0, ACP v1 unless noted.
-Tested 2026-12-28 on macOS under launchd: see [macOS](#macos). Sleep, logout and
-reboot were not tested.
+Tested 2026-12-28 on macOS under launchd: see [macOS](#macos). Logout and reboot
+were not tested.
 
 ## Design
 
@@ -135,9 +135,23 @@ launchd job of its own, 3 of 3.
   a systemd scope: list the descendants (`ps -axo pid,ppid`) *before* a SIGKILL and
   kill those too.
 
+### Sleep
+
+One sleep, with two real Claude sessions, each with its daemon as a launchd job and
+its holder started with `setsid` at spawn. Nothing was lost, and in both the journal
+is exactly the log.
+
+- **Permission pending, about 11 minutes asleep:** daemon, holder and agent kept their
+  pids and the request was still waiting. Allowed after waking, the command ran once.
+- **Mid-reply, about 12 seconds asleep:** the reply went on by itself and ended
+  normally, all 2000 lines in order. macOS had woken in the background (a dark wake)
+  after 12 s, and the reply finished before the long sleep began. So this does not
+  show what a sleep long enough to drop Claude's connection does to a reply.
+
 ### Not tested on macOS
 
-Sleep, logout, reboot, and whether macOS shows a background-item notice.
+A long sleep in mid-reply, logout, reboot, and whether macOS shows a background-item
+notice.
 
 ## Also learned
 
@@ -151,7 +165,7 @@ Sleep, logout, reboot, and whether macOS shows a background-item notice.
 
 ## Not covered
 
-Sleep, logout and reboot on macOS, log rotation, a full disk (the holder exits, which ends the
+Logout and reboot on macOS, log rotation, a full disk (the holder exits, which ends the
 session), upgrading the holder's own protocol, and `session/cancel`.
 
 ## Run

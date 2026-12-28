@@ -17,8 +17,9 @@ Tested 2026-12-28 on macOS 26.7.3, arm64, claude 2.1.358 (haiku).
   end its process group, so the test can detect a death.
 - **Results and the recommended way are in `README.md`: met.**
 - **Design changes are listed: met,** below.
-- **Sleep, logout, reboot and the background-item notice: not tested.** They need the
-  user.
+- **Sleep: partly tested.** A pending permission survived about 11 minutes asleep, and a
+  reply survived about 12 seconds. A long sleep in mid-reply was not tested.
+- **Logout, reboot and the background-item notice: not tested.** They need the user.
 
 ## What the design must change
 
