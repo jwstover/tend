@@ -90,6 +90,13 @@ func (s *Store) CreateAgentSession(ctx context.Context, n task.Session, startReq
 			}); err != nil {
 				return fmt.Errorf("saving the first prompt: %w", err)
 			}
+			// A session with a prompt waiting is not idle.
+			if _, err := q.SetAgentSessionStatus(ctx, gen.SetAgentSessionStatusParams{
+				Status: string(task.SessionWorking), ID: row.ID,
+			}); err != nil {
+				return err
+			}
+			row.Status = string(task.SessionWorking)
 		}
 		out, err = sessionToDomain(row)
 		return err
@@ -249,8 +256,16 @@ func (s *Store) ApplySessionUpdate(ctx context.Context, id int64, holder string,
 			}
 		}
 		// Last, so that the status is the session's newest activity.
-		if u.Status != "" {
-			if _, err := q.SetAgentSessionStatus(ctx, gen.SetAgentSessionStatusParams{Status: string(u.Status), ID: id}); err != nil {
+		if status := u.Status; status != "" {
+			// A prompt the agent has not been sent yet is work to do.
+			if status == task.SessionIdle {
+				if _, err := q.GetOpenSessionPrompt(ctx, id); err == nil {
+					status = task.SessionWorking
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+			}
+			if _, err := q.SetAgentSessionStatus(ctx, gen.SetAgentSessionStatusParams{Status: string(status), ID: id}); err != nil {
 				return err
 			}
 		}
@@ -266,21 +281,30 @@ func (s *Store) ApplySessionUpdate(ctx context.Context, id int64, holder string,
 // is refused with task.ErrPromptBusy while another is unfinished, and with
 // task.ErrSessionChanged when the holder is no longer the session's.
 func (s *Store) QueuePrompt(ctx context.Context, p task.SessionPrompt, holder string) error {
-	n, err := s.q.InsertSessionPrompt(ctx, gen.InsertSessionPromptParams{
-		DeviceID: p.DeviceID, RequestID: p.RequestID, Body: p.Text, SessionID: p.SessionID, Holder: holder,
+	err := s.inTx(ctx, func(q *gen.Queries) error {
+		n, err := q.InsertSessionPrompt(ctx, gen.InsertSessionPromptParams{
+			DeviceID: p.DeviceID, RequestID: p.RequestID, Body: p.Text, SessionID: p.SessionID, Holder: holder,
+		})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := q.GetOpenSessionPrompt(ctx, p.SessionID); err == nil {
+				return task.ErrPromptBusy
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			return task.ErrSessionChanged
+		}
+		_, err = q.SetAgentSessionStatus(ctx, gen.SetAgentSessionStatusParams{
+			Status: string(task.SessionWorking), ID: p.SessionID,
+		})
+		return err
 	})
 	if err != nil {
 		return fmt.Errorf("saving a prompt for session %d: %w", p.SessionID, err)
 	}
-	if n > 0 {
-		return nil
-	}
-	if _, ok, err := s.OpenPrompt(ctx, p.SessionID); err != nil {
-		return err
-	} else if ok {
-		return task.ErrPromptBusy
-	}
-	return task.ErrSessionChanged
+	return nil
 }
 
 // PromptByRequest is the prompt a request queued; ok is false when it
@@ -319,7 +343,13 @@ func (s *Store) SetPromptState(ctx context.Context, id int64, state task.PromptS
 // InterruptSession drops a session's queued prompt and asks for the one the
 // agent has to be interrupted.
 func (s *Store) InterruptSession(ctx context.Context, id int64) error {
-	if err := s.q.CancelSessionPrompts(ctx, id); err != nil {
+	err := s.inTx(ctx, func(q *gen.Queries) error {
+		if err := q.CancelSessionPrompts(ctx, id); err != nil {
+			return err
+		}
+		return q.IdleUnpromptedSession(ctx, id)
+	})
+	if err != nil {
 		return fmt.Errorf("interrupting session %d: %w", id, err)
 	}
 	return nil

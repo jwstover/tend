@@ -137,6 +137,8 @@ type Querier interface {
 	GetTaskBranch(ctx context.Context, arg GetTaskBranchParams) (TaskBranch, error)
 	GetWorkflow(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByName(ctx context.Context, name string) (Workflow, error)
+	// After a queued prompt is dropped there may be nothing left to do.
+	IdleUnpromptedSession(ctx context.Context, id int64) error
 	InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error)
 	InsertSessionPermission(ctx context.Context, arg InsertSessionPermissionParams) (int64, error)
 	// Only for the agent the caller saw, one unfinished prompt at a time.

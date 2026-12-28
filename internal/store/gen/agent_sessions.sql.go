@@ -352,6 +352,20 @@ func (q *Queries) GetSessionPromptByRequest(ctx context.Context, arg GetSessionP
 	return i, err
 }
 
+const idleUnpromptedSession = `-- name: IdleUnpromptedSession :exec
+UPDATE agent_sessions
+SET status = 'idle', status_updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')
+WHERE agent_sessions.id = ? AND agent_sessions.status = 'working'
+  AND NOT EXISTS (SELECT 1 FROM session_prompts p
+                  WHERE p.session_id = agent_sessions.id AND p.state IN ('queued', 'taken'))
+`
+
+// After a queued prompt is dropped there may be nothing left to do.
+func (q *Queries) IdleUnpromptedSession(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, idleUnpromptedSession, id)
+	return err
+}
+
 const insertSessionPermission = `-- name: InsertSessionPermission :execrows
 INSERT INTO session_permissions (session_id, holder, rpc_id, title, detail, options)
 VALUES (?, ?, ?, ?, ?, ?)

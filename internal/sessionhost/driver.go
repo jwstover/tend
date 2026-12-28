@@ -383,7 +383,9 @@ func (d *driver) step(ctx context.Context) (over bool) {
 			d.remove(ctx)
 			return true
 		}
-		if sess.Ending && !d.isReady {
+		// Stopped before it was ready: there is nothing to recap. One the
+		// log shows was ready is read back as ready first.
+		if _, wasReady := d.conv.reply[keyMode]; sess.Ending && !d.isReady && !wasReady {
 			d.end(ctx)
 			return true
 		}
