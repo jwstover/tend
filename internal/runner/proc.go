@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -237,6 +238,13 @@ func (e ProcExec) Recover(ctx context.Context, req StepExec) (Recovery, error) {
 	}
 	stale := a.Session != req.StepRun.SessionExternalID
 	if a.Live {
+		// No pid: its daemon died just as it started the process. It may
+		// still be on its way into its unit, which therefore cannot say.
+		if a.PID == 0 {
+			if pid := findStarted(a.Session); pid != 0 {
+				a.PID, a.Start = pid, processStart(pid)
+			}
+		}
 		if a.Unit == "" || stale {
 			stopAttempt(a)
 		}
@@ -294,9 +302,43 @@ func (e ProcExec) Leftovers() []Leftover {
 	return out
 }
 
-// running reports whether the attempt's process is still there. A record
-// with no pid is from a daemon that died as it started one: only its unit
-// can tell.
+// findStarted looks for the headless claude (or the systemd-run about to
+// become it) started for session, 0 when there is none. Its arguments carry
+// the session id, which nothing else does.
+func findStarted(session string) int {
+	if session == "" {
+		return 0
+	}
+	matches := func(args []string) bool {
+		return slices.Contains(args, "-p") && slices.Contains(args, session)
+	}
+	if procs, err := filepath.Glob("/proc/[0-9]*/cmdline"); err == nil && len(procs) > 0 {
+		for _, p := range procs {
+			b, err := os.ReadFile(p)
+			if err != nil || !matches(strings.Split(string(b), "\x00")) {
+				continue
+			}
+			if pid, err := strconv.Atoi(filepath.Base(filepath.Dir(p))); err == nil {
+				return pid
+			}
+		}
+		return 0
+	}
+	out, err := exec.Command("ps", "-A", "-ww", "-o", "pid=,args=").Output()
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(out)) {
+		if f := strings.Fields(line); len(f) > 1 && matches(f[1:]) {
+			pid, _ := strconv.Atoi(f[0])
+			return pid
+		}
+	}
+	return 0
+}
+
+// running reports whether the attempt's process is still there. With no
+// pid to go by, only its unit can tell.
 func running(a attempt) bool {
 	if a.PID == 0 {
 		return a.Unit != "" && unit.Active(a.Unit)
