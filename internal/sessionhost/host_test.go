@@ -494,6 +494,30 @@ func TestIdleCloseAndResumeByPrompt(t *testing.T) {
 }
 
 func TestKillingTheDaemon(t *testing.T) {
+	t.Run("mid-start", func(t *testing.T) {
+		r := newRig(t, "")
+		r.flag("slow-init", true)
+		start := api.SessionStartParams{
+			RequestID: daemonclient.NewRequestID(), TaskID: r.taskID, Agent: "one", Cwd: r.cwd, Prompt: "say hi",
+		}
+		cut := make(chan error, 1)
+		go func() { cut <- r.call(api.MethodSessionStart, start, nil) }()
+		r.eventually("the handshake", func() bool { return len(r.did("initialize.txt")) == 1 })
+		r.kill()
+		<-cut
+		r.revive()
+		var out api.SessionResult
+		r.must(api.MethodSessionStart, start, &out)
+		r.status(out.Session.ID, api.StatusIdle)
+		var list api.SessionListResult
+		r.must(api.MethodSessionList, api.SessionListParams{}, &list)
+		if len(list.Sessions) != 1 || r.holders() != 1 {
+			t.Fatalf("%d sessions, %d holders", len(list.Sessions), r.holders())
+		}
+		want(t, "initialized", r.did("initialize.txt"), "initialize")
+		want(t, "opened", r.did("opened.txt"), "session/new mcp=1 system=true")
+		want(t, "prompts", r.did("prompts.txt"), "say hi")
+	})
 	t.Run("mid-reply", func(t *testing.T) {
 		r := newRig(t, "")
 		sess := r.start("one", "slow 40")

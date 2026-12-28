@@ -173,6 +173,10 @@ func runFake() {
 			record("answers.txt", answer)
 			f.answers <- answer
 		case "initialize":
+			record("initialize.txt", "initialize")
+			if flag("slow-init") {
+				time.Sleep(time.Second)
+			}
 			if flag("hang-init") {
 				continue
 			}
