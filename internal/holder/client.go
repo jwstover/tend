@@ -12,7 +12,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -38,7 +37,8 @@ type Conn struct {
 	protocol int
 	ended    bool
 
-	wmu sync.Mutex
+	mu  sync.Mutex // guards nc and file, and is never held over a write
+	wmu sync.Mutex // one write at a time
 }
 
 // Attach reads the holder's log from offset from, which is 0 or the Next of
@@ -77,8 +77,8 @@ func (c *Conn) openFile() error {
 
 // Close drops the connection, which unblocks Next. The holder goes on.
 func (c *Conn) Close() error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.nc != nil {
 		return c.nc.Close()
 	}
@@ -115,11 +115,11 @@ func (c *Conn) Next() (Record, error) {
 			if errors.Is(err, net.ErrClosed) || c.holderStays() {
 				return Record{}, fmt.Errorf("%w: %w", ErrDisconnected, err)
 			}
-			c.wmu.Lock()
+			c.mu.Lock()
 			_ = c.nc.Close()
 			c.nc = nil
 			err = c.openFile()
-			c.wmu.Unlock()
+			c.mu.Unlock()
 			if err != nil {
 				return Record{}, err
 			}
@@ -169,15 +169,16 @@ func (c *Conn) Send(key string, line []byte) error {
 	}
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if c.nc == nil {
+	c.mu.Lock()
+	nc := c.nc
+	c.mu.Unlock()
+	if nc == nil {
 		return ErrEnded
 	}
 	msg := append(append(append([]byte(key), ' '), line...), '\n')
-	if _, err := c.nc.Write(msg); err != nil {
-		if errors.Is(err, syscall.EPIPE) || errors.Is(err, net.ErrClosed) {
-			return fmt.Errorf("%w: %w", ErrDisconnected, err)
-		}
-		return fmt.Errorf("sending to the holder: %w", err)
+	// Whatever went wrong, attaching again and resending is safe.
+	if _, err := nc.Write(msg); err != nil {
+		return fmt.Errorf("%w: %w", ErrDisconnected, err)
 	}
 	return nil
 }

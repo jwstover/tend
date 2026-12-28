@@ -97,7 +97,7 @@ Every feature decision defers to this principle. If a feature adds friction to c
 - `golang.org/x/term` — reads the API token from a terminal without echoing it.
 
 **Daemon**
-- `golang.org/x/sys/unix` — only for reading a Unix socket peer's uid, which the standard library cannot do on macOS.
+- `golang.org/x/sys/unix` — for reading a Unix socket peer's uid, which the standard library cannot do on macOS, and for making a holder a child subreaper on Linux.
 
 **Explicitly rejected:** any ORM (GORM/ent), any cgo, any web framework. Go composes libraries; it does not need a Phoenix-style framework here.
 
@@ -650,7 +650,7 @@ A holder (`internal/holder`, `tend hold <dir>`; tend tasks #322, #331) keeps one
 - **Where.** `<db>.holders/<hash of device id and request_id>/` (0700, files 0600): `spec.json`, `pid.json` (pids with start times), `lock` (held for the holder's life: how one is known to live), `log`, `stderr` (the agent's, the last 1MB at most), `holder.log`, `reserve`. The socket is beside the daemon's (`h-<hash>.sock`, 0600, peer uid checked). The environment is never written to disk. A directory runs at most once: the log is created exclusively.
 - **Starting.** `Manager.Start` resolves the agent to an absolute path and spawns `tend hold` with `Setsid`, in a scope `tend-hold-<db>-<hash>.scope` where there is systemd. Without it, on anything but macOS, the daemon's log gets a warning. It is idempotent per request.
 - **Was it created?** `Manager.Lookup` answers `Created`, `NotCreated` or `Unknown`, for a `daemon.Action`'s `Check`. `NotCreated` removes a directory that never got a log, under its lock, so a late holder cannot run.
-- **Finding them again.** The daemon calls `Manager.Recover` when it opens the database: it removes what never started, stops what a killed holder left running, and returns every holder with a log. Ended ones are returned too, to be read to the end.
+- **Finding them again.** The daemon calls `Manager.Recover` when it opens the database: it removes what never started and returns every holder with a log, then stops in the background what a killed holder left running (the daemon must not be slow to listen). Ended ones are returned too, to be read to the end.
 - **Ending.** When the agent exits, is stopped or cannot be recorded, the holder kills everything it started (it is a child subreaper on Linux, since agents run commands in sessions of their own). A full disk cuts the half-written record off, gives up the reserve to write the reason, and sends it to a connected daemon even if it cannot be written. Cost does not grow with the log: nothing reads it whole, and it is never trimmed (#322 decision 7).
 - **Deleting.** `Holder.Remove` stops the holder and deletes its directory and socket. Call it once the session has ended and its transcript is saved.
 - **Versions.** `holder.ProtocolVersion` is sent by both ends of a connection and written in the files. Changes may only add (fields a reader ignores, record kinds it skips), and a holder serves every older daemon. `compat_test.go` and `testdata/v1` freeze protocol 1: never edit them.

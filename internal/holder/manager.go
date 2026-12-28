@@ -178,8 +178,9 @@ func (m *Manager) Start(ctx context.Context, req Request) (*Holder, error) {
 	case Unknown:
 		return nil, fmt.Errorf("cannot tell whether request %s has a holder already", req.RequestID)
 	}
-	// Real absolute paths: a holder may get a PATH with no version
-	// manager on it.
+	// An absolute path, as a holder may get another PATH. A version
+	// manager's shim is not seen through: the caller names the real
+	// binary.
 	path, err := exec.LookPath(req.Argv[0])
 	if err != nil {
 		return nil, fmt.Errorf("finding the agent: %w", err)
@@ -304,7 +305,9 @@ func (m *Manager) Find() ([]*Holder, error) {
 
 // Recover is Find for a daemon that has just started: it also clears up
 // after holders that never started, and stops what a holder that died left
-// running. No Start may run meanwhile.
+// running. No Start may run meanwhile. The stopping goes on after it has
+// returned, until ctx ends: it can take seconds a holder, and a daemon's
+// clients do not wait that long for it to come up.
 func (m *Manager) Recover(ctx context.Context) ([]*Holder, error) {
 	entries, err := os.ReadDir(m.root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -318,15 +321,25 @@ func (m *Manager) Recover(ctx context.Context) ([]*Holder, error) {
 		settle(filepath.Join(m.root, e.Name()), 0)
 	}
 	holders, err := m.Find()
+	var dead []*Holder
 	for _, h := range holders {
 		if h.Alive() {
 			m.log.Info("found a holder", "request_id", h.RequestID())
-			continue
-		}
-		if err := h.Stop(ctx); err != nil {
-			m.log.Error("clearing up after a holder", "request_id", h.RequestID(), "err", err)
+		} else {
+			dead = append(dead, h)
 		}
 	}
+	go func() {
+		for _, h := range dead {
+			if ctx.Err() != nil {
+				return
+			}
+			// One removed meanwhile has nothing left to stop.
+			if err := h.Stop(ctx); err != nil && exists(h.dir) {
+				m.log.Error("clearing up after a holder", "request_id", h.RequestID(), "err", err)
+			}
+		}
+	}()
 	return holders, err
 }
 
