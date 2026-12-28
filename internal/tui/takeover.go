@@ -19,7 +19,7 @@ import (
 // a takeover is: make the runner let go, then resume the step's session
 // exactly as `r` resumes any session.
 //
-//  1. `t` in the run view (or `r` on a paused run's step session) writes
+//  1. `t` in the run view (or `r` on a paused run's step session)
 //     pauses the run. The daemon SIGTERMs the step's claude (whose
 //     transcript stays resumable), and the TUI waits until the daemon says
 //     it is no longer driving the run (waitRunnerGone).

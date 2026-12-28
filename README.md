@@ -2,7 +2,7 @@
 
 A fast, keyboard-driven task tracker for the terminal. Capture with `tend add`, then *tend* to your tasks in the TUI. It also runs and tracks Claude Code sessions and multi-step agent workflows tied to tasks.
 
-Everything lives in one local SQLite file. There's no daemon and no account.
+Everything lives in one local SQLite file. There's no account. Workflow runs are driven by a small background daemon that starts itself when one is needed; task tracking never uses it.
 
 ## Setup
 
@@ -49,7 +49,7 @@ That's all you need for task tracking. The rest of the setup is optional.
 
 | For | Install | Notes |
 | --- | --- | --- |
-| Claude Code sessions and workflows | [`claude`](https://docs.claude.com/en/docs/claude-code) and `tmux` on your `PATH` | Without them, the session and workflow features turn themselves off. |
+| Claude Code sessions and workflows | [`claude`](https://docs.claude.com/en/docs/claude-code) on your `PATH`, and `tmux` for interactive sessions | Workflow runs need only `claude`. Without `tmux`, sessions can't be backgrounded. |
 | Scheduled workflow runs | `tend schedule install` | Installs a launchd agent (macOS) or systemd timer (Linux) that runs `tend schedule tick` every minute. Remove it with `tend schedule uninstall`. |
 | Clickable desktop notifications (macOS) | `brew install terminal-notifier` | Without it, notifications still appear but clicking them does nothing. See the note below. |
 | Jira titles for pasted issue URLs | `tend auth jira login` | Your credentials are stored in the OS keychain. |
