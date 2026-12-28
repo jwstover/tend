@@ -577,8 +577,8 @@ func (a app) killSelectedAgent() tea.Cmd {
 	if sess.Headless() {
 		if row.run != nil && !row.run.State.Terminal() && row.run.State != workflow.RunPaused {
 			runID := row.run.ID
-			return a.mutate(flash{kind: flashDone, text: fmt.Sprintf("run %d cancelled — the runner is stopping its step", runID)},
-				func() error { return a.store.SetRunState(a.ctx, runID, workflow.RunCancelled) })
+			return a.mutate(flash{kind: flashDone, text: fmt.Sprintf("run %d cancelled — its step is being stopped", runID)},
+				func() error { return a.runs.Cancel(a.ctx, runID) })
 		}
 		if sess.Status == task.SessionEnded {
 			return statusCmd(flash{text: "session already ended"})

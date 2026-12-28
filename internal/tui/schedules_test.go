@@ -10,7 +10,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -108,6 +107,14 @@ func TestSchedulesViewRunNowBusyFlashes(t *testing.T) {
 	}
 }
 
+// countingStarter records the due claims the ticker asks for.
+type countingStarter struct{ started atomic.Int64 }
+
+func (c *countingStarter) StartSchedule(_ context.Context, id int64, _ bool) (int64, string, error) {
+	c.started.Store(id)
+	return 1, "", nil
+}
+
 func TestScheduleTickerFiresDueSchedules(t *testing.T) {
 	_, s := newTestApp(t)
 	sc := mustSchedule(t, s, "due")
@@ -116,20 +123,16 @@ func TestScheduleTickerFiresDueSchedules(t *testing.T) {
 		t.Fatalf("SetScheduleEnabled: %v", err)
 	}
 
-	var launched atomic.Int64
+	starter := &countingStarter{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	launch := runner.LaunchFunc(func(_ context.Context, runID int64) (string, error) {
-		launched.Store(runID)
-		return "tend-wf-test", nil
-	})
-	go runScheduleTicker(ctx, s, launch, 20*time.Millisecond)
+	go runScheduleTicker(ctx, s, starter, 20*time.Millisecond)
 
 	deadline := time.Now().Add(3 * time.Second)
-	for launched.Load() == 0 && time.Now().Before(deadline) {
+	for starter.started.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if launched.Load() == 0 {
-		t.Fatal("ticker never launched the due schedule")
+	if starter.started.Load() == 0 {
+		t.Fatal("ticker never started the due schedule")
 	}
 }

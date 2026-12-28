@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 
@@ -9,16 +8,13 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/jwstover/tend/internal/agent"
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
-// Running a workflow on a task: the `w` key. The run is driven headlessly
-// by the runner (internal/runner, `tend workflow run`) in its own tmux
-// session; the TUI only creates the run and starts that process, then
-// gets the terminal straight back. Watching the run is `v` (runview.go);
-// the runner's own output is in its tmux session and runner.log.
+// Running a workflow on a task: the `w` key. The daemon drives the run;
+// the TUI only asks for it and gets the terminal straight back. Watching
+// the run is `v` (runview.go).
 //
 // The flow is three messages long, each produced by a Cmd so the store is
 // never touched from Update:
@@ -26,12 +22,10 @@ import (
 //  1. `w` lists the workflows (workflowsForRunMsg) and opens a picker in
 //     the session/project picker mould.
 //  2. Picking one checks it can run at all -- it has steps, every step's
-//     prompt renders, claude and tmux are on $PATH -- (workflowRunReadyMsg),
-//     then prompts for a cwd, defaulting to the task's most recent session
+//     prompt renders, claude is on $PATH -- (workflowRunReadyMsg), then
+//     prompts for a cwd, defaulting to the task's most recent session
 //     directory like a plain launch does.
-//  3. Submitting the cwd writes the run (pending) and launches its runner
-//     in tmux (workflowRunStartedMsg), which claims the run and takes it
-//     from there.
+//  3. Submitting the cwd sends run.start (workflowRunStartedMsg).
 
 // workflowRunRequest is the validated intent to run one workflow on one
 // task.
@@ -44,14 +38,8 @@ type workflowRunRequest struct {
 // reason runRecap is one: the launch path fires from the Update loop the
 // tests drive, and this repo's own dev machine has claude installed while
 // CI does not, so a direct call would make the tests' outcome depend on
-// the host. tmuxInstalled and launchRunner are seams for the same reason.
-var (
-	checkInstalled = agent.CheckInstalled
-	tmuxInstalled  = agent.TmuxInstalled
-	launchRunner   = func(ctx context.Context, s runner.LaunchStore, runID int64, dbPath string) (string, error) {
-		return runner.Launch(ctx, s, runID, dbPath, false)
-	}
-)
+// the host.
+var checkInstalled = agent.CheckInstalled
 
 // loadWorkflowsForRun fetches the workflows to choose from, off the
 // update loop, and opens the picker once loaded.
@@ -179,9 +167,6 @@ func (a app) checkWorkflowRunnableCmd(t task.Task, w workflow.Workflow) tea.Cmd 
 		if err := checkInstalled(); err != nil {
 			return errMsg{err}
 		}
-		if !tmuxInstalled() {
-			return errMsg{runner.ErrNoTmux}
-		}
 		sessions, err := a.store.ListSessionsForTask(a.ctx, t.ID)
 		if err != nil {
 			return errMsg{err}
@@ -206,25 +191,18 @@ func (a *app) openWorkflowCwdPrompt(msg workflowRunReadyMsg) tea.Cmd {
 	return cmd
 }
 
-// startWorkflowRunCmd writes the run and starts its runner. The run is
-// created pending; the runner claims it from inside its tmux session. A
-// runner that cannot be started fails the run on the spot -- a pending
-// run nobody will ever claim would otherwise sit there looking live --
-// and the error is what the user sees.
+// startWorkflowRunCmd asks the daemon to start the run.
 func (a app) startWorkflowRunCmd(req workflowRunRequest, cwd string) tea.Cmd {
 	return func() tea.Msg {
-		run, err := a.store.CreateRun(a.ctx, req.w.ID, req.t.ID, cwd)
+		id, err := a.runs.Start(a.ctx, req.w.ID, req.t.ID, cwd)
 		if err != nil {
 			return errMsg{err}
 		}
-		name, err := launchRunner(a.ctx, a.store, run.ID, a.dbPath)
+		run, err := a.store.GetRun(a.ctx, id)
 		if err != nil {
-			if ferr := a.store.FailRun(a.ctx, run.ID, err.Error()); ferr != nil {
-				return errMsg{fmt.Errorf("%w (and failing run %d: %v)", err, run.ID, ferr)}
-			}
 			return errMsg{err}
 		}
-		return workflowRunStartedMsg{req: req, run: run, tmuxSession: name}
+		return workflowRunStartedMsg{req: req, run: run}
 	}
 }
 
