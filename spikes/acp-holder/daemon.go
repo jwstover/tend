@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -59,12 +60,15 @@ func call(id, method string, params any) string {
 }
 
 // startHolder starts a holder for argv detached from this process.
-func startHolder(dir string, argv []string) error {
+func startHolder(dir string, argv []string) error { return spawnHolder(dir, argv, nil) }
+
+func spawnHolder(dir string, argv []string, attr *syscall.SysProcAttr) error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	cmd := exec.Command(self, append([]string{"hold", dir}, argv...)...)
+	cmd.SysProcAttr = attr
 	if cmd.Stderr, err = os.Create(filepath.Join(dir, "holder.stderr")); err != nil {
 		return err
 	}

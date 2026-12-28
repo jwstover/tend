@@ -10,7 +10,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: acph hold|daemon|fake|fuzz|real ...")
+		fmt.Fprintln(os.Stderr, "usage: acph hold|daemon|fake|fuzz|real|job|launch|matrix|steps ...")
 		os.Exit(2)
 	}
 	args := os.Args[2:]
@@ -32,6 +32,16 @@ func main() {
 		err = fuzzCmd(args)
 	case "real":
 		err = realCmd(args)
+	case "job":
+		err = jobCmd(args)
+	case "launch":
+		err = launchCmd(args)
+	case "matrix":
+		err = matrixCmd(args)
+	case "stepjob":
+		err = stepJobCmd(args)
+	case "steps":
+		err = stepsCmd(args)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}

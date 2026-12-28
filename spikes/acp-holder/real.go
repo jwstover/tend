@@ -16,11 +16,23 @@ import (
 // session is one real Claude session under test: a holder, the adapter in it,
 // and whichever daemon is alive now.
 type session struct {
+	name     string
+	agent    []string
 	dir, cwd string
 	args     []string
 	d        *exec.Cmd
 	t0       time.Time
 }
+
+// viaJob, when set, is how a launchd job started for the daemon starts its
+// holder; the daemon is then stopped with bootout, not SIGKILL.
+var (
+	viaJob  string
+	jobTag  string            // keeps the labels of runs at the same time apart
+	jobVars map[string]string // the job's EnvironmentVariables
+)
+
+func (s *session) jobID() string { return "real-" + jobTag + s.name }
 
 func (s *session) say(format string, a ...any) {
 	fmt.Printf("  %6.2fs  %s\n", time.Since(s.t0).Seconds(), fmt.Sprintf(format, a...))
@@ -35,8 +47,15 @@ func newSession(root, name, cwd string, args ...string) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &session{dir: dir, cwd: cwd, args: append([]string{"daemon", "-dir", dir, "-cwd", cwd}, args...), t0: time.Now()}
-	if err := startHolder(dir, []string{"node", adapter}); err != nil {
+	node, err := exec.LookPath("node") // launchd's PATH would not find it
+	if err != nil {
+		return nil, err
+	}
+	s := &session{name: name, agent: []string{node, adapter}, dir: dir, cwd: cwd, args: append([]string{"daemon", "-dir", dir, "-cwd", cwd}, args...), t0: time.Now()}
+	if viaJob != "" {
+		return s, nil // the job starts it
+	}
+	if err := startHolder(dir, s.agent); err != nil {
 		return nil, err
 	}
 	return s, waitFor(filepath.Join(dir, sockName))
@@ -44,6 +63,15 @@ func newSession(root, name, cwd string, args ...string) (*session, error) {
 
 func (s *session) start() {
 	self, _ := os.Executable()
+	if viaJob != "" {
+		args := append([]string{self, "job", "-id", s.jobID(), "-method", viaJob, "-agent", strings.Join(s.agent, "|")}, s.args[1:]...)
+		p := plist{label: labelPrefix + s.jobID(), args: args, env: jobVars, stderr: filepath.Join(s.dir, "daemon.stderr")}
+		path := filepath.Join(s.dir, "daemon.plist")
+		if err := errors.Join(p.write(path), bootstrap(path), waitFor(filepath.Join(s.dir, sockName))); err != nil {
+			panic(err)
+		}
+		return
+	}
 	s.d = exec.Command(self, s.args...)
 	s.d.Stderr = os.Stderr
 	if err := s.d.Start(); err != nil {
@@ -52,6 +80,12 @@ func (s *session) start() {
 }
 
 func (s *session) kill9() {
+	if viaJob != "" {
+		d := readPid(filepath.Join(s.dir, "daemon.pid"))
+		err := bootout(labelPrefix + s.jobID())
+		s.say("daemon's job booted out (%v), daemon alive: %v", err, alive(d))
+		return
+	}
 	_ = s.d.Process.Kill()
 	_ = s.d.Wait()
 	s.say("daemon SIGKILLed")
@@ -74,6 +108,11 @@ func (s *session) until(what string, limit time.Duration, ok func(string) bool) 
 }
 
 func (s *session) finish() error {
+	if viaJob != "" {
+		err := poll("the daemon to finish", 90*time.Second, func() bool { return exists(filepath.Join(s.dir, "finished")) })
+		s.say("daemon finished its script: %v", err == nil)
+		return err
+	}
 	done := make(chan error, 1)
 	go func() { done <- s.d.Wait() }()
 	select {
@@ -147,13 +186,20 @@ func stopHolder(dir string) {
 	}
 }
 
+// children lists every descendant of pid. It reads ps, not /proc, so it works on
+// macOS too.
 func children(pid int) (out []int) {
-	b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/task/%d/children", pid, pid))
-	for _, f := range strings.Fields(string(b)) {
-		var c int
-		_, _ = fmt.Sscan(f, &c)
-		out = append(out, c)
-		out = append(out, children(c)...)
+	b, _ := exec.Command("ps", "-axo", "pid=,ppid=").Output()
+	kids := map[int][]int{}
+	for _, l := range strings.Split(string(b), "\n") {
+		var c, p int
+		if n, _ := fmt.Sscan(l, &c, &p); n == 2 {
+			kids[p] = append(kids[p], c)
+		}
+	}
+	for todo := []int{pid}; len(todo) > 0; todo = todo[1:] {
+		out = append(out, kids[todo[0]]...)
+		todo = append(todo, kids[todo[0]]...)
 	}
 	return out
 }
@@ -169,7 +215,16 @@ func realCmd(args []string) error {
 	fs := flag.NewFlagSet("real", flag.ExitOnError)
 	root := fs.String("root", "", "directory for state and workdirs")
 	only := fs.String("only", "", "run tests whose name contains this")
+	fs.StringVar(&viaJob, "launchd", "", "run the daemon as a launchd job that starts its holder this way: setsid | launchd")
+	fs.StringVar(&jobTag, "tag", "", "with -launchd: added to the job labels")
+	vars := fs.String("vars", "PATH,CLAUDE_CODE_EXECUTABLE", "with -launchd: the variables the job is given")
 	_ = fs.Parse(args)
+	jobVars = map[string]string{}
+	for _, k := range strings.Split(*vars, ",") {
+		if v := os.Getenv(k); v != "" {
+			jobVars[k] = v
+		}
+	}
 	for _, t := range []struct {
 		name string
 		run  func(root, name, cwd string) error
@@ -203,6 +258,13 @@ func realCmd(args []string) error {
 			fmt.Println("  PASS")
 		}
 		stopHolder(filepath.Join(*root, t.name))
+		if viaJob != "" {
+			id := (&session{name: t.name}).jobID()
+			if err := bootout(labelPrefix + id); err != nil {
+				fmt.Println("  cleanup:", err)
+			}
+			_ = bootout(holderLabel(id)) // gone already if its holder has ended
+		}
 	}
 	return nil
 }
@@ -255,6 +317,9 @@ func permission(root, name, cwd, verdict string) error {
 		return err
 	}
 	s.kill9()
+	if viaJob != "" {
+		time.Sleep(25 * time.Second) // launchd may kill late
+	}
 	time.Sleep(5 * time.Second)
 	s.start()
 	time.Sleep(time.Second)
@@ -360,13 +425,26 @@ func noHolder(root, name, cwd, perm, prompt, what string, at func(string) bool) 
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	left := 0
-	for _, k := range kids {
-		if alive(k) {
-			left++
+	var left, slow []int
+	for i := range 100 { // a grandchild may take a moment to notice
+		left = left[:0]
+		for _, k := range kids {
+			if alive(k) {
+				left = append(left, k)
+			}
 		}
+		if i == 0 {
+			slow = append(slow, left...)
+		}
+		if len(left) == 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
-	s.say("adapter alive: %v; %d of its %d child processes left", alive(a), left, len(kids))
+	s.say("adapter alive: %v; of its %d child processes %d were left at once, %d after 5 s", alive(a), len(kids), len(slow), len(left))
+	for _, k := range left {
+		s.say("left: %s", identity(k))
+	}
 	time.Sleep(10 * time.Second)
 	s.say("the command ran %d times while nothing drove it", made(cwd))
 

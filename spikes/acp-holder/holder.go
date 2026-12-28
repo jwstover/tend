@@ -61,7 +61,9 @@ func (h *holder) append(rec []byte) {
 
 func holdCmd(dir string, argv []string) error {
 	// A holder outlives whoever started it.
-	_, _ = syscall.Setsid()
+	if os.Getenv("ACPH_NO_SETSID") == "" { // set only as the control in the launchd tests
+		_, _ = syscall.Setsid()
+	}
 	logf, err := os.OpenFile(filepath.Join(dir, logName), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err

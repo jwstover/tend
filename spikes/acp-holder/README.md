@@ -7,7 +7,8 @@ the user.
 
 Tested 2026-12-16 on Linux: claude 2.1.348 (haiku),
 `@agentclientprotocol/claude-agent-acp` 0.118.0, ACP v1 unless noted.
-**macOS and launchd were not tested.**
+Tested 2026-12-28 on macOS under launchd: see [macOS](#macos). Sleep, logout and
+reboot were not tested.
 
 ## Design
 
@@ -47,7 +48,96 @@ pipe. `acph hold` owns it instead, and does nothing else. It does not parse ACP.
   again.
 - **systemd:** `setsid` is not enough. Stopping the daemon's unit killed a holder
   started as its child. A holder started through `systemd-run --user` survived.
+  On macOS `setsid` **is** enough.
 - **Memory (RSS):** holder 12 MB, adapter 144 MB, claude 203 MB.
+
+## macOS
+
+macOS 26.7.3 (25G342), arm64, go 1.27.4, node 22.1.0, claude 2.1.358 (haiku), the
+same adapter.
+
+**Start the holder as an ordinary child in a new session, made at spawn:**
+`SysProcAttr{Setsid: true}` in Go. It needs no plist, no launchd job of its own and
+no key in the daemon's plist. When a job ends, launchd kills what is left of the
+job's process group; a process in another session is not in it.
+
+The holder itself works as on Linux: 25 of 25 fuzz rounds, and all five `holder-*`
+tests with real Claude.
+
+### Start method against way of stopping
+
+Three runs of each, 162 in all, with the fake agent waiting for a permission. Each
+waited 30 s after the stop. "Lives" means that holder and agent kept their pids, and
+a new daemon then finished the conversation with every message once.
+
+| | A: plain child | A + `AbandonProcessGroup` | B: `setsid`, by the holder or at spawn | B + `AbandonProcessGroup` | D: own launchd job |
+|---|---|---|---|---|---|
+| `bootout` | **dies** | lives | lives | lives | lives |
+| `bootout`, SIGTERM ignored, `ExitTimeOut` 3 | **dies** | lives | lives | lives | lives |
+| `kickstart -k` | **dies** | lives | lives | lives | lives |
+| `kill -9` | **dies** | lives | lives | lives | lives |
+| `kill -9` with `KeepAlive` | **dies** | lives | lives | lives | lives |
+| Upgrade, new file renamed over the old | **dies** | lives | lives | lives | lives |
+| Upgrade, old file written over | **dies** | lives, see below | lives, see below | lives, see below | lives, see below |
+| Short job starts a daemon with `setsid`, exits | lives | lives | lives | lives | lives |
+| Short job starts a plain daemon, exits | **dies** | lives | lives | lives | lives |
+
+- **A short-lived job can start the daemon** if it starts it with `setsid`. As a
+  plain child the daemon dies with the job; `AbandonProcessGroup` on that job also
+  saves it.
+- **Never write over the binary in place.** While a holder still runs from it, macOS
+  kills every new process started from that file (`OS_REASON_CODESIGNING`), so the
+  new daemon cannot start. The holder keeps running. Renaming a new file over it
+  works, and also repairs it.
+- **A new binary's first start is slow:** 1.3 s here, against 0.015 s after that,
+  and many at once wait for each other.
+- **D works but gains nothing here.** A plist outside `~/Library/LaunchAgents` can be
+  bootstrapped. With `RunAtLoad`, `LaunchOnlyOnce` and no `KeepAlive` it was not
+  started again, and launchd removed the job by itself when the holder ended. But
+  the job gets launchd's environment, so what it needs must be written into a plist.
+
+### Real Claude
+
+Mid-reply, permission allowed, permission rejected and mid-tool all passed with the
+daemon as a launchd job stopped by `bootout`, once each with `setsid` by the holder,
+`setsid` at spawn, and D.
+
+- **Environment:** a job gets `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`,
+  `SSH_AUTH_SOCK` and a bare `PATH`. That is enough if the holder is given absolute
+  paths. A version manager's shim is not one: asdf's `node` needs `asdf` on `PATH`,
+  and failed. With the real `node` it worked with no variables added. Without
+  `CLAUDE_CODE_EXECUTABLE` the adapter ran the Claude it bundles (2.1.347), not the
+  installed one (2.1.358), so set it.
+- **Login** worked, and no run stopped for a Keychain prompt.
+
+### A plain `claude -p`
+
+The same method works: started with `Setsid: true` and stdout on a file, it ran about
+20 s past the `bootout` and ended with a successful `result` line, 3 of 3. So did a
+launchd job of its own, 3 of 3.
+
+| Kept from the starter | `setsid` at spawn | Own launchd job | `systemd-run --scope` |
+|---|---|---|---|
+| Environment | yes | no, only what the plist says | yes |
+| Working directory | yes | no, `/` unless the plist says | yes |
+| Open files | yes | no, only the plist's stdout and stderr paths | yes |
+| Process id | yes, known at spawn | from `launchctl print` | yes |
+| Exit status | only to the daemon that started it | `launchctl print`, while the job stays loaded | yes |
+
+- **Find and check it later:** save its pid **and start time** (`ps -o lstart=`); a pid
+  alone can be reused. A later daemon cannot get the exit status, so the `result`
+  line has to say how it ended.
+- **Stop it:** SIGTERM to its process group. Claude then stopped its running command
+  and nothing was left, 3 of 3.
+- **SIGKILL leaves the command running,** 6 of 6. Claude runs each command in a
+  session of its own, so the signal to the group did not reach it, and launchd did not
+  stop it either when claude had a job of its own. We found no equivalent of stopping
+  a systemd scope: list the descendants (`ps -axo pid,ppid`) *before* a SIGKILL and
+  kill those too.
+
+### Not tested on macOS
+
+Sleep, logout, reboot, and whether macOS shows a background-item notice.
 
 ## Also learned
 
@@ -61,7 +151,7 @@ pipe. `acph hold` owns it instead, and does nothing else. It does not parse ACP.
 
 ## Not covered
 
-macOS and launchd, log rotation, a full disk (the holder exits, which ends the
+Sleep, logout and reboot on macOS, log rotation, a full disk (the holder exits, which ends the
 session), upgrading the holder's own protocol, and `session/cancel`.
 
 ## Run
@@ -71,4 +161,11 @@ session), upgrading the holder's own protocol, and `session/cancel`.
     CLAUDE_CODE_EXECUTABLE=$(which claude) ./acph real -root /some/empty/dir
     CLAUDE_CODE_EXECUTABLE=$(which claude) python3 v2check.py /another/empty/dir
 
-`real` and `v2check.py` use your Claude login and a few short haiku turns.
+On macOS, under launchd (needs `node` itself on `PATH`, not a shim):
+
+    go build -o /short/dir/a . && go build -ldflags '-X main.build=2' -o /short/dir/b .
+    /short/dir/a matrix -root /short/empty/dir -new /short/dir/b
+    CLAUDE_CODE_EXECUTABLE=$(which claude) /short/dir/a real -root /short/empty/dir2 -launchd spawn-setsid -only holder-
+    CLAUDE_CODE_EXECUTABLE=$(which claude) /short/dir/a steps -root /short/empty/dir3
+
+`real`, `steps` and `v2check.py` use your Claude login and a few short haiku turns.

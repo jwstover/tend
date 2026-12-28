@@ -213,3 +213,10 @@ Criteria:
       that it can't.
 - [ ] The results and the recommended way to start a holder are in `README.md`.
 - [ ] If the design has to change, `MACOS-RESULT.md` says how.
+
+## Resume here
+
+Parts 1 to 3 are done (2026-12-28); see `README.md`, "macOS", and `MACOS-RESULT.md`.
+Part 4 has not been started. Nothing is running and no launchd job is loaded. `~/acph`
+on the Mac still holds the raw logs of these runs: never commit them, and delete the
+directory once Part 4 is done or dropped. After Part 4, update both files.
