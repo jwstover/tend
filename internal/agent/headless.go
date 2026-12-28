@@ -142,6 +142,10 @@ type HeadlessResult struct {
 	NumTurns          int
 	CostUSD           float64
 	PermissionDenials int
+	// NoSession reports a --resume of a session claude does not have, as
+	// after a step was interrupted before claude got going. Nothing of the
+	// step ran.
+	NoSession bool
 }
 
 // streamEvent is the subset of a stream-json line ParseStream reads. Every
@@ -157,6 +161,7 @@ type streamEvent struct {
 	NumTurns          int               `json:"num_turns"`
 	TotalCostUSD      float64           `json:"total_cost_usd"`
 	PermissionDenials []json.RawMessage `json:"permission_denials"`
+	StartupFailure    string            `json:"startup_failure_reason"`
 }
 
 // ParseStream reads a stream-json log — live from a pipe or after the
@@ -201,6 +206,7 @@ func parseResultLine(line []byte) (HeadlessResult, bool) {
 		NumTurns:          ev.NumTurns,
 		CostUSD:           ev.TotalCostUSD,
 		PermissionDenials: len(ev.PermissionDenials),
+		NoSession:         ev.StartupFailure == "resume_target_not_found",
 	}, true
 }
 

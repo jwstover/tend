@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -23,9 +22,9 @@ type scheduleHarness struct {
 
 func newScheduleHarness(t *testing.T) *scheduleHarness {
 	t.Helper()
-	oldClaude, oldTmux := checkClaude, tmuxPresent
-	checkClaude, tmuxPresent = func() error { return nil }, func() bool { return true }
-	t.Cleanup(func() { checkClaude, tmuxPresent = oldClaude, oldTmux })
+	oldClaude := checkClaude
+	checkClaude = func() error { return nil }
+	t.Cleanup(func() { checkClaude = oldClaude })
 
 	ctx := context.Background()
 	s, err := store.Open(ctx, t.TempDir()+"/tend.db")
@@ -168,15 +167,12 @@ func (h *scheduleHarness) seedDueSchedule() workflow.Schedule {
 	return sc
 }
 
-// stubLaunch replaces the runner-launch seam, returning its call count.
-func stubLaunch(t *testing.T, fail error) *int {
-	t.Helper()
-	old := launchRunner
-	t.Cleanup(func() { launchRunner = old })
-	n := new(int)
-	launchRunner = func(context.Context, runner.LaunchStore, int64, string) (string, error) {
-		*n++
-		return "tend-wf-x", fail
+// started counts the runs the daemon was asked to start for a schedule.
+func started(d *fakeRuns) (n int) {
+	for _, c := range d.calls {
+		if c.name == "schedule" {
+			n++
+		}
 	}
 	return n
 }
@@ -184,46 +180,45 @@ func stubLaunch(t *testing.T, fail error) *int {
 func TestScheduleTickStartsDueOnce(t *testing.T) {
 	h := newScheduleHarness(t)
 	h.seedDueSchedule()
-	n := stubLaunch(t, nil)
+	d := stubDaemon(t, h.s)
 
 	out, errOut, err := h.run("tick")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out != "started run 1 for schedule \"due1\"\n" || errOut != "" || *n != 1 {
-		t.Errorf("tick out = %q, err = %q, launches = %d", out, errOut, *n)
+	if out != "started run 1 for schedule \"due1\"\n" || errOut != "" || started(d) != 1 {
+		t.Errorf("tick out = %q, err = %q, starts = %d", out, errOut, started(d))
 	}
 	out, errOut, err = h.run("tick")
-	if err != nil || out != "" || errOut != "" || *n != 1 {
-		t.Errorf("second tick out = %q, err = %q, %v, launches = %d", out, errOut, err, *n)
+	if err != nil || out != "" || errOut != "" || started(d) != 1 {
+		t.Errorf("second tick out = %q, err = %q, %v, starts = %d", out, errOut, err, started(d))
 	}
 }
 
-func TestScheduleTickLaunchFailureFailsRun(t *testing.T) {
+// A tick that cannot reach the daemon claims nothing, so the schedule is
+// still due for the next one.
+func TestScheduleTickWithoutADaemonLeavesItDue(t *testing.T) {
 	h := newScheduleHarness(t)
 	h.seedDueSchedule()
-	stubLaunch(t, errors.New("no tmux today"))
+	d := stubDaemon(t, h.s)
+	d.err = errors.New("no daemon")
 
 	out, errOut, err := h.run("tick")
 	if err != nil {
 		t.Fatalf("tick must exit 0 on a failed schedule: %v", err)
 	}
-	if out != "" || !strings.Contains(errOut, `failed "due1": no tmux today`) {
+	if out != "" || !strings.Contains(errOut, `failed "due1": claiming schedule 1: no daemon`) {
 		t.Errorf("out = %q, err = %q", out, errOut)
 	}
-	run, err := h.s.GetRun(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if run.State != workflow.RunFailed || !strings.Contains(run.Error, "no tmux today") {
-		t.Errorf("run = %s %q", run.State, run.Error)
+	if due, err := h.s.DueSchedules(context.Background(), time.Now()); err != nil || len(due) != 1 {
+		t.Errorf("due = %v, %v; want the schedule still due", due, err)
 	}
 }
 
 func TestScheduleRunNow(t *testing.T) {
 	h := newScheduleHarness(t)
 	h.seedDueSchedule()
-	n := stubLaunch(t, nil)
+	d := stubDaemon(t, h.s)
 	if _, _, err := h.run("pause", "due1"); err != nil {
 		t.Fatal(err)
 	}
@@ -232,26 +227,12 @@ func TestScheduleRunNow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "started run 1: W on #1") || !strings.Contains(out, "tend workflow status 1") || *n != 1 {
-		t.Errorf("out = %q, launches = %d", out, *n)
+	if !strings.Contains(out, "started run 1: W on #1") || !strings.Contains(out, "tend workflow status 1") || started(d) != 1 {
+		t.Errorf("out = %q, starts = %d", out, started(d))
 	}
 
 	_, _, err = h.run("run-now", "due1")
-	if !errors.Is(err, workflow.ErrScheduleBusy) || *n != 1 {
-		t.Errorf("second run-now err = %v, launches = %d", err, *n)
-	}
-}
-
-func TestScheduleRunNowLaunchFailure(t *testing.T) {
-	h := newScheduleHarness(t)
-	h.seedDueSchedule()
-	stubLaunch(t, errors.New("boom"))
-
-	_, _, err := h.run("run-now", "due1")
-	if err == nil || !strings.Contains(err.Error(), "run 1 failed to start: boom") {
-		t.Fatalf("err = %v", err)
-	}
-	if run, _ := h.s.GetRun(context.Background(), 1); run.State != workflow.RunFailed {
-		t.Errorf("run state = %s", run.State)
+	if !errors.Is(err, workflow.ErrScheduleBusy) || started(d) != 2 {
+		t.Errorf("second run-now err = %v, starts = %d", err, started(d))
 	}
 }

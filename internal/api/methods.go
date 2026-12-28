@@ -102,12 +102,26 @@ type RunGetResult struct {
 	Steps []StepRun `json:"steps"`
 }
 
-// RunStartParams starts a workflow on a task.
+// RunStartParams starts a workflow on a task: either the three of
+// workflow_id, task_id and cwd, or a schedule_id, which says all three.
 type RunStartParams struct {
 	RequestID  RequestID  `json:"request_id"`
-	WorkflowID WorkflowID `json:"workflow_id"`
-	TaskID     TaskID     `json:"task_id"`
-	Cwd        string     `json:"cwd"`
+	WorkflowID WorkflowID `json:"workflow_id,omitempty"`
+	TaskID     TaskID     `json:"task_id,omitempty"`
+	Cwd        string     `json:"cwd,omitempty"`
+	// ScheduleID starts a run of a schedule.
+	ScheduleID ScheduleID `json:"schedule_id,omitempty"`
+	// DueOnly claims the schedule's due time: nothing starts unless it is
+	// due, and its next time moves on. Without it the run starts now,
+	// refused while the schedule's last run is live.
+	DueOnly bool `json:"due_only,omitempty"`
+}
+
+// RunStartResult is the run that was started. A due schedule may start
+// none, saying why in Skipped.
+type RunStartResult struct {
+	Run     *Run   `json:"run,omitempty"`
+	Skipped string `json:"skipped,omitempty"`
 }
 
 // RunActionParams names the run that run.pause or run.cancel acts on.
@@ -208,7 +222,7 @@ func Methods() []Method {
 		method[StreamCloseParams, Empty](MethodStreamClose, AccessOpen, "Close a stream."),
 		method[RunListParams, RunListResult](MethodRunList, AccessOpen, "List runs."),
 		method[RunGetParams, RunGetResult](MethodRunGet, AccessOpen, "Get a run and its steps."),
-		method[RunStartParams, RunResult](MethodRunStart, AccessOpen, "Start a workflow on a task."),
+		method[RunStartParams, RunStartResult](MethodRunStart, AccessOpen, "Start a workflow on a task."),
 		method[RunActionParams, RunResult](MethodRunPause, AccessOpen, "Pause a run."),
 		method[RunActionParams, RunResult](MethodRunCancel, AccessOpen, "Cancel a run."),
 		method[RunResumeParams, RunResult](MethodRunResume, AccessOpen, "Resume a paused run."),

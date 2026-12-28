@@ -158,8 +158,10 @@ func newLogsFixture(t *testing.T, dir string) *logsFakeStore {
 	}
 }
 
-func runLogs(s *logsFakeStore, args ...string) (string, error) {
-	return runOn(newWorkflowLogsCmd(func(context.Context) (WorkflowStore, error) { return s, nil }), args)
+func runLogs(t *testing.T, s *logsFakeStore, args ...string) (string, error) {
+	t.Helper()
+	stubDaemon(t, s)
+	return runOn(newWorkflowLogsCmd(func(context.Context) (WorkflowStore, error) { return s, nil }, func() string { return "" }), args)
 }
 
 func TestWorkflowLogsPicksStep(t *testing.T) {
@@ -203,7 +205,7 @@ func TestWorkflowLogsPicksStep(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newLogsFixture(t, t.TempDir())
-			out, err := runLogs(s, tc.args...)
+			out, err := runLogs(t, s, tc.args...)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
@@ -225,7 +227,7 @@ func TestWorkflowLogsPicksStep(t *testing.T) {
 func TestWorkflowLogsDefaultsToLastStepWithoutCurrent(t *testing.T) {
 	s := newLogsFixture(t, t.TempDir())
 	s.run.CurrentStepRunID = nil
-	out, err := runLogs(s, "7")
+	out, err := runLogs(t, s, "7")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -238,7 +240,7 @@ func TestWorkflowLogsNoStepRunsYet(t *testing.T) {
 	s := newLogsFixture(t, t.TempDir())
 	s.stepRuns = nil
 	s.run.CurrentStepRunID = nil
-	_, err := runLogs(s, "7")
+	_, err := runLogs(t, s, "7")
 	if err == nil || !strings.Contains(err.Error(), "run 7 has no step runs yet") {
 		t.Fatalf("err = %v, want no step runs yet", err)
 	}
@@ -247,7 +249,7 @@ func TestWorkflowLogsNoStepRunsYet(t *testing.T) {
 func TestWorkflowLogsAgentStepWithoutLogPath(t *testing.T) {
 	s := newLogsFixture(t, t.TempDir())
 	s.stepRuns[2].LogPath = ""
-	_, err := runLogs(s, "7")
+	_, err := runLogs(t, s, "7")
 	if err == nil || !strings.Contains(err.Error(), "no log yet for step 3 (implement)") {
 		t.Fatalf("err = %v, want no log yet", err)
 	}
@@ -257,7 +259,7 @@ func TestWorkflowLogsMissingFilePrintsNothing(t *testing.T) {
 	dir := t.TempDir()
 	s := newLogsFixture(t, dir)
 	s.stepRuns[2].LogPath = filepath.Join(dir, "not-written-yet.jsonl")
-	out, err := runLogs(s, "7")
+	out, err := runLogs(t, s, "7")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -269,7 +271,7 @@ func TestWorkflowLogsMissingFilePrintsNothing(t *testing.T) {
 func TestWorkflowLogsRenderedVersusRaw(t *testing.T) {
 	s := newLogsFixture(t, t.TempDir())
 
-	rendered, err := runLogs(s, "7")
+	rendered, err := runLogs(t, s, "7")
 	if err != nil {
 		t.Fatalf("rendered: %v", err)
 	}
@@ -278,7 +280,7 @@ func TestWorkflowLogsRenderedVersusRaw(t *testing.T) {
 		t.Errorf("rendered = %q, want %q", rendered, want)
 	}
 
-	raw, err := runLogs(s, "7", "--raw")
+	raw, err := runLogs(t, s, "7", "--raw")
 	if err != nil {
 		t.Fatalf("raw: %v", err)
 	}
@@ -292,7 +294,7 @@ func TestWorkflowLogsRunnerLog(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", dataHome)
 	s := newLogsFixture(t, t.TempDir())
 
-	_, err := runLogs(s, "7", "--runner")
+	_, err := runLogs(t, s, "7", "--runner")
 	if err == nil || !strings.Contains(err.Error(), "runner.log") {
 		t.Fatalf("err = %v, want an error naming the missing runner.log", err)
 	}
@@ -306,7 +308,7 @@ func TestWorkflowLogsRunnerLog(t *testing.T) {
 	}
 	// --runner is plain text: --step and --raw are ignored rather than
 	// refused, and the lines come out as written.
-	out, err := runLogs(s, "7", "--runner", "--step", "9")
+	out, err := runLogs(t, s, "7", "--runner", "--step", "9")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -360,7 +362,7 @@ func TestWorkflowLogsFollowStopsWhenStepFinishes(t *testing.T) {
 	var err error
 	go func() {
 		defer close(done)
-		out, err = runLogs(s, "7", "-f")
+		out, err = runLogs(t, s, "7", "-f")
 	}()
 	select {
 	case <-done:
@@ -392,7 +394,7 @@ func TestWorkflowLogsFollowStopsWhenRunEnds(t *testing.T) {
 	var err error
 	go func() {
 		defer close(done)
-		out, err = runLogs(s, "7", "-f")
+		out, err = runLogs(t, s, "7", "-f")
 	}()
 	select {
 	case <-done:
@@ -432,7 +434,7 @@ func TestWorkflowLogsFollowRunnerLogUntilTerminal(t *testing.T) {
 	var err error
 	go func() {
 		defer close(done)
-		out, err = runLogs(s, "7", "--runner", "-f")
+		out, err = runLogs(t, s, "7", "--runner", "-f")
 	}()
 	select {
 	case <-done:
@@ -450,10 +452,11 @@ func TestWorkflowLogsFollowRunnerLogUntilTerminal(t *testing.T) {
 func TestWorkflowLogsFollowEndsQuietlyOnCancel(t *testing.T) {
 	shortPoll(t)
 	s := newLogsFixture(t, t.TempDir())
-	cmd := newWorkflowLogsCmd(func(context.Context) (WorkflowStore, error) { return s, nil })
+	cmd := newWorkflowLogsCmd(func(context.Context) (WorkflowStore, error) { return s, nil }, func() string { return "" })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	cmd.SetContext(ctx)
+	stubDaemon(t, s)
 
 	// Ctrl-C is a cancelled context: the follow returns nil, not
 	// context.Canceled, after printing what was there.

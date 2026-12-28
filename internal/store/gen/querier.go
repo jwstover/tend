@@ -97,6 +97,7 @@ type Querier interface {
 	// One-shot handoff: only an unfinished step run takes an outcome, so a
 	// second finish_step call affects zero rows and the first outcome stands.
 	FinishStepRun(ctx context.Context, arg FinishStepRunParams) (int64, error)
+	GetApproval(ctx context.Context, id int64) (Approval, error)
 	GetLastFinishedStepDeliverable(ctx context.Context, runID int64) (string, error)
 	GetPreviousScheduledRun(ctx context.Context, arg GetPreviousScheduledRunParams) (WorkflowRun, error)
 	GetProject(ctx context.Context, id int64) (Project, error)
@@ -159,6 +160,9 @@ type Querier interface {
 	// non-null when the note is freestanding or its task was deleted.
 	ListLogEntriesBetween(ctx context.Context, arg ListLogEntriesBetweenParams) ([]ListLogEntriesBetweenRow, error)
 	ListLogEntriesForTask(ctx context.Context, taskID sql.NullInt64) ([]LogEntry, error)
+	// Open means answerable: its run is parked at that very gate. run_id 0
+	// lists every run's.
+	ListOpenApprovals(ctx context.Context, runID int64) ([]Approval, error)
 	// Every task not yet closed (done or canceled), in every project and at any depth: the
 	// candidate list for the TUI's dependency picker. A closed task cannot
 	// usefully block anything, so it is left out; someday and snoozed tasks
@@ -172,6 +176,7 @@ type Querier interface {
 	// renders as rows, so the number beside a project is what selecting it
 	// produces, not a larger figure that counts sub-tasks the list hides.
 	ListProjects(ctx context.Context) ([]ListProjectsRow, error)
+	ListRuns(ctx context.Context) ([]WorkflowRun, error)
 	ListRunsForTask(ctx context.Context, taskID int64) ([]WorkflowRun, error)
 	ListSchedules(ctx context.Context) ([]Schedule, error)
 	// Ordered oldest-first so a caller building a per-task map ends up with
@@ -204,6 +209,11 @@ type Querier interface {
 	// survives a non-ASCII comment slipping in.
 	ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
 	PruneRequests(ctx context.Context, finishedAt sql.NullString) (int64, error)
+	// Back to pending for the daemon to pick up (run.resume, run.retry). error
+	// is kept, unlike every other move: it is how the runner that claims a
+	// retried run knows why it failed. tmux_session is cleared, since the run
+	// is the daemon's from here on.
+	QueueRun(ctx context.Context, id int64) (int64, error)
 	// Half of Store.DeleteProject's transaction: project_id carries no foreign
 	// key (see 00007's comment), so orphan prevention is explicit here.
 	ReassignProjectTasks(ctx context.Context, arg ReassignProjectTasksParams) error
@@ -224,6 +234,7 @@ type Querier interface {
 	// of the three fields. instr, not LIKE, so a typed % or _ is literal.
 	// Title hits sort first, then newest.
 	SearchTasks(ctx context.Context, arg SearchTasksParams) ([]Task, error)
+	SetApprovalDevice(ctx context.Context, arg SetApprovalDeviceParams) error
 	SetProjectArchived(ctx context.Context, arg SetProjectArchivedParams) error
 	// '' clears the default working directory; see migration 00010.
 	SetProjectCwd(ctx context.Context, arg SetProjectCwdParams) error

@@ -12,7 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/runner"
+	"github.com/jwstover/tend/internal/wire"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -165,22 +167,18 @@ func (a app) toggleSchedule(sc workflow.Schedule) tea.Cmd {
 	}
 }
 
-// runScheduleNow starts a run of the schedule right away and launches its
-// runner; a launch that fails fails the run so none is left looking live.
+// runScheduleNow starts a run of the schedule right away.
 func (a app) runScheduleNow(sc workflow.Schedule) tea.Cmd {
 	return func() tea.Msg {
-		run, err := a.store.StartScheduleNow(a.ctx, sc.ID)
-		if errors.Is(err, workflow.ErrScheduleBusy) {
+		id, _, err := a.runs.StartSchedule(a.ctx, sc.ID, false)
+		var refused *wire.Error
+		if errors.As(err, &refused) && refused.Kind() == api.ErrBusy {
 			return statusMsg{text: sc.Name + ": the last run is still live"}
 		}
 		if err != nil {
 			return statusMsg{isErr: true, text: err.Error()}
 		}
-		if _, err := runner.Launch(a.ctx, a.store, run.ID, a.dbPath, false); err != nil {
-			_ = a.store.FailRun(a.ctx, run.ID, err.Error())
-			return statusMsg{isErr: true, text: fmt.Sprintf("run %d could not start: %v", run.ID, err)}
-		}
-		return refreshMsg{status: flash{kind: flashDone, text: fmt.Sprintf("started run %d of %s", run.ID, sc.Name)}}
+		return refreshMsg{status: flash{kind: flashDone, text: fmt.Sprintf("started run %d of %s", id, sc.Name)}}
 	}
 }
 
@@ -252,7 +250,7 @@ func (a app) schedulesHints() [][2]string {
 // is attached. The first tick is one interval out. Errors and results are
 // dropped on purpose: the DB writes reach the view through the change
 // watcher, and a failed run is on its row.
-func runScheduleTicker(ctx context.Context, s runner.ScheduleStore, launch runner.LaunchFunc, interval time.Duration) {
+func runScheduleTicker(ctx context.Context, s runner.ScheduleStore, starter runner.Starter, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -260,7 +258,7 @@ func runScheduleTicker(ctx context.Context, s runner.ScheduleStore, launch runne
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			_, _ = runner.Tick(ctx, s, now, launch, runner.QuotaGuard)
+			_, _ = runner.TickVia(ctx, s, starter, now, runner.QuotaGuard)
 		}
 	}
 }

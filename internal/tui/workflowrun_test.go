@@ -3,13 +3,13 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -23,44 +23,10 @@ func stubClaudeInstalled(t *testing.T) {
 	t.Cleanup(func() { checkInstalled = prev })
 }
 
-// stubTmuxInstalled does the same for tmux, which the runner needs.
-func stubTmuxInstalled(t *testing.T, installed bool) {
-	t.Helper()
-	prev := tmuxInstalled
-	tmuxInstalled = func() bool { return installed }
-	t.Cleanup(func() { tmuxInstalled = prev })
-}
-
-// launchRecord is what a stubbed launchRunner saw.
-type launchRecord struct {
-	runID  int64
-	dbPath string
-}
-
-// stubLaunchRunner replaces the tmux launch with one that records the
-// call and, like the real thing, stores the tmux session name on the run;
-// err, when set, is what the launch fails with instead.
-func stubLaunchRunner(t *testing.T, err error) *launchRecord {
-	t.Helper()
-	rec := &launchRecord{}
-	prev := launchRunner
-	launchRunner = func(ctx context.Context, s runner.LaunchStore, runID int64, dbPath string) (string, error) {
-		rec.runID, rec.dbPath = runID, dbPath
-		if err != nil {
-			return "", err
-		}
-		name := "tend-wf-stub"
-		return name, s.SetRunTmuxSession(ctx, runID, name)
-	}
-	t.Cleanup(func() { launchRunner = prev })
-	return rec
-}
-
 // runnable stubs everything the pre-flight checks shell out for.
 func runnable(t *testing.T) {
 	t.Helper()
 	stubClaudeInstalled(t)
-	stubTmuxInstalled(t, true)
 }
 
 // oneStepWorkflow authors a workflow with a single agent step carrying
@@ -206,7 +172,6 @@ func TestRunWorkflowSubmitCreatesRunAndStartsRunner(t *testing.T) {
 	}
 	w, _ := oneStepWorkflow(t, s, "fix a bug", "Fix #{{.Task.ID}} in {{.Cwd}}.")
 	runnable(t)
-	rec := stubLaunchRunner(t, nil)
 	m = drive(t, m, refreshMsg{})
 	m = stepW(t, m)
 	m = drive(t, m, enter()) // pick → cwd prompt
@@ -226,23 +191,22 @@ func TestRunWorkflowSubmitCreatesRunAndStartsRunner(t *testing.T) {
 		t.Fatalf("runs = %+v, want one", runs)
 	}
 	run := runs[0]
-	if run.WorkflowID != w.ID || run.Cwd != "/tmp/repo" || run.State != workflow.RunPending || run.TmuxSession != "tend-wf-stub" {
-		t.Errorf("run = %+v, want pending on %s in /tmp/repo with the runner's tmux session", run, w.Name)
+	if run.WorkflowID != w.ID || run.Cwd != "/tmp/repo" || run.State != workflow.RunPending || run.TmuxSession != "" {
+		t.Errorf("run = %+v, want pending on %s in /tmp/repo", run, w.Name)
 	}
-	if rec.runID != run.ID {
-		t.Errorf("runner launched for run %d, want %d", rec.runID, run.ID)
+	if got := testDaemon.named("start"); len(got) != 1 {
+		t.Errorf("daemon calls = %+v, want one start", testDaemon.calls)
 	}
 	if srs, _ := s.ListStepRunsForRun(ctx, run.ID); len(srs) != 0 {
 		t.Errorf("the TUI wrote %d step runs; the runner owns those", len(srs))
 	}
-	if a.status.isErr || !strings.Contains(a.status.text, "fix a bug") || !strings.Contains(a.status.text, "tend-wf-stub") {
-		t.Errorf("status = %+v, want a flash naming the workflow and its tmux session", a.status)
+	if a.status.isErr || !strings.Contains(a.status.text, "fix a bug") || !strings.Contains(a.status.text, fmt.Sprintf("run %d", run.ID)) {
+		t.Errorf("status = %+v, want a flash naming the workflow and the run", a.status)
 	}
 }
 
-// A runner that cannot be started fails the run with the reason rather
-// than leaving a pending run nobody will claim, and the error is shown.
-func TestRunWorkflowLaunchFailureFailsRun(t *testing.T) {
+// A daemon that cannot be reached starts nothing, and the error is shown.
+func TestRunWorkflowWithoutADaemon(t *testing.T) {
 	ctx := context.Background()
 	m, s := newTestApp(t)
 	tk, err := s.AddTask(ctx, "do the thing")
@@ -251,19 +215,18 @@ func TestRunWorkflowLaunchFailureFailsRun(t *testing.T) {
 	}
 	oneStepWorkflow(t, s, "fix a bug", "Fix it.")
 	runnable(t)
-	stubLaunchRunner(t, errors.New("starting runner for run 1 in tmux: duplicate session"))
+	testDaemon.err = errors.New("the tend daemon failed to start")
 	m = drive(t, m, refreshMsg{})
 	m = stepW(t, m)
 	m = drive(t, m, enter())
 	m = drive(t, m, enter()) // accept the prefilled cwd
 
 	a := m.(app)
-	if !a.status.isErr || !strings.Contains(a.status.text, "duplicate session") {
-		t.Errorf("status = %+v, want the launch error", a.status)
+	if !a.status.isErr || !strings.Contains(a.status.text, "failed to start") {
+		t.Errorf("status = %+v, want the daemon's error", a.status)
 	}
-	runs, _ := s.ListRunsForTask(ctx, tk.ID)
-	if len(runs) != 1 || runs[0].State != workflow.RunFailed || !strings.Contains(runs[0].Error, "duplicate session") {
-		t.Errorf("runs = %+v, want one failed run carrying the reason", runs)
+	if runs, _ := s.ListRunsForTask(ctx, tk.ID); len(runs) != 0 {
+		t.Errorf("runs = %+v, want none", runs)
 	}
 }
 
@@ -286,21 +249,11 @@ func TestRunWorkflowRefusals(t *testing.T) {
 			name:   "claude missing",
 			prompt: "Fix it.",
 			setup: func(t *testing.T) {
-				stubTmuxInstalled(t, true)
 				prev := checkInstalled
 				checkInstalled = func() error { return errors.New("claude: not found") }
 				t.Cleanup(func() { checkInstalled = prev })
 			},
 			want: "claude: not found",
-		},
-		{
-			name:   "tmux missing",
-			prompt: "Fix it.",
-			setup: func(t *testing.T) {
-				stubClaudeInstalled(t)
-				stubTmuxInstalled(t, false)
-			},
-			want: "tmux",
 		},
 	}
 	for _, tc := range cases {

@@ -6,11 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 
 	"github.com/jwstover/tend/internal/cli"
 	"github.com/jwstover/tend/internal/daemon"
 	"github.com/jwstover/tend/internal/mcpserver"
+	"github.com/jwstover/tend/internal/runhost"
+	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/tui"
 	"github.com/jwstover/tend/internal/version"
@@ -49,7 +52,10 @@ func main() {
 		return tui.Run(ctx, s, watcher, dbPath)
 	}
 	runDaemon := func(ctx context.Context, dbPath string) error {
-		return daemon.Run(ctx, daemon.Options{
+		// The database's path is known once the daemon has resolved it.
+		steps := &runner.ProcExec{}
+		host := runhost.New(steps, slog.Default())
+		return daemon.Run(ctx, host.Options(daemon.Options{
 			DBPath:  dbPath,
 			Version: version.String(),
 			Open: func(ctx context.Context, dbPath string) (daemon.Database, error) {
@@ -62,12 +68,14 @@ func main() {
 					s.Close()
 					return daemon.Database{}, err
 				}
+				steps.DBPath = dbPath
+				host.Attach(s)
 				return daemon.Database{
 					Changes: w, Requests: s,
 					Close: func() error { return errors.Join(w.Close(), s.Close()) },
 				}, nil
 			},
-		})
+		}))
 	}
 	if err := cli.Execute(open, runTUI, openMCP, openWorkflow, openSchedule, openTask, runDaemon); err != nil {
 		fmt.Fprintln(os.Stderr, "tend:", err)

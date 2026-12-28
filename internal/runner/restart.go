@@ -2,13 +2,19 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jwstover/tend/internal/workflow"
 )
 
-// RestartStore is the slice of Store that RestartStep needs, in the
-// LaunchStore idiom: the TUI's takeover picker calls it and should not
+// ErrRunnerAlive refuses a change to a run something is still driving: a
+// second runner, or a second claude on a step's session, is exactly the
+// double-drive the claim guards against.
+var ErrRunnerAlive = errors.New("its runner is still running")
+
+// RestartStore is the slice of Store that RestartStep needs: a takeover's
+// "rerun this step" calls it and should not
 // have to carry the whole runner interface to do so.
 type RestartStore interface {
 	GetStepRun(ctx context.Context, id int64) (workflow.StepRun, error)

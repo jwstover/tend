@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/jwstover/tend/internal/api"
+	"github.com/jwstover/tend/internal/unit"
 	"github.com/jwstover/tend/internal/wire"
 )
 
@@ -51,6 +52,9 @@ type Options struct {
 	// SilenceLimit is how long a subscription waits without a frame before
 	// reconnecting; three heartbeats by default.
 	SilenceLimit time.Duration
+
+	// scoped puts a started daemon in a systemd scope of its own.
+	scoped bool
 }
 
 const (
@@ -80,7 +84,7 @@ func Dial(ctx context.Context, opts Options) (*Client, error) {
 		opts.APIVersions = []int{api.Version}
 	}
 	if opts.Command == nil {
-		opts.Command = daemonCommand
+		opts.Command, opts.scoped = daemonCommand, true
 	}
 	if opts.SilenceLimit <= 0 {
 		opts.SilenceLimit = 3 * api.HeartbeatSeconds * time.Second
@@ -267,6 +271,14 @@ func (c *Client) start(ctx context.Context) (*net.UnixConn, error) {
 	// log takes its output, a panic's trace included.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, log, log
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	// Its own scope as well: a `tend` run by a workflow step would
+	// otherwise start a daemon inside that step's scope, to be stopped
+	// with it.
+	if c.opts.scoped && unit.Available() {
+		if cmd, err = unit.Wrap(cmd, unit.Name("daemon-"+unit.Key(c.paths.DB))); err != nil {
+			return nil, fmt.Errorf("starting the tend daemon: %w", err)
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("starting the tend daemon: %w", err)
 	}

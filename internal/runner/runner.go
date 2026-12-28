@@ -1,7 +1,7 @@
-// Package runner drives one workflow run from step to step: it is the
-// process behind the hidden `tend workflow run <run-id>`, hosted in its
-// own tmux session (agent.RunnerSessionName) and gone when the run
-// reaches a terminal state. A process per run, never a daemon.
+// Package runner drives one workflow run from step to step. The daemon
+// (internal/runhost) runs one Runner per live run; the hidden `tend
+// workflow run <run-id>` still runs one on its own, as the tmux sessions
+// started before the daemon did.
 //
 // The loop, from tend task #179:
 //
@@ -98,6 +98,30 @@ type StepExec struct {
 	TaskID  int64
 	Prompt  string
 	Resume  bool
+	// Nudged marks the one follow-up turn for a step that did not hand off.
+	Nudged bool
+}
+
+// Recoverer is an Exec whose step processes can outlive the runner that
+// started them.
+type Recoverer interface {
+	// Recover deals with what an earlier runner left of the step run's
+	// latest attempt: it waits for a process that is still running,
+	// stopping it when ctx is cancelled as Run does, and reports what the
+	// attempt left.
+	Recover(ctx context.Context, req StepExec) (Recovery, error)
+}
+
+// Recovery is an earlier attempt as Recover found it. The zero value is
+// "nothing known".
+type Recovery struct {
+	// Found reports that the attempt reached a result.
+	Found  bool
+	Result agent.HeadlessResult
+	Nudged bool
+	// LogOffset is where the latest attempt's output starts in the log,
+	// which holds every attempt's.
+	LogOffset int64
 }
 
 // Exec is the seam between the transition logic and the claude process.
@@ -120,6 +144,9 @@ type Runner struct {
 	Exec  Exec
 	Poll  time.Duration
 	Log   io.Writer
+	// Wake, when set, makes a wait look at the database at once rather
+	// than at the next poll.
+	Wake <-chan struct{}
 }
 
 // DefaultPoll is how often the runner checks for a pause, cancel or gate
@@ -193,6 +220,13 @@ func (r *Runner) Run(ctx context.Context, runID int64, takeover bool) error {
 				return r.stopped(ctx, run, err)
 			}
 		}
+		if sr.Finished() {
+			// finish_step is called mid-session, so the process that handed
+			// off may still be running. The next step waits for it.
+			if _, err := r.recover(ctx, run, sr); err != nil {
+				return r.stopped(ctx, run, err)
+			}
+		}
 		last = &sr
 	}
 
@@ -251,6 +285,20 @@ func (r *Runner) claim(ctx context.Context, runID int64, takeover bool) (workflo
 		return workflow.Run{}, "", fmt.Errorf("run %d: %w", runID, ErrAlreadyRunning)
 	}
 	r.logf("run %d: taking over a run left %s", run.ID, run.State)
+	// A gate answered while nobody was driving leaves the run waiting for
+	// a review that has happened.
+	if run.State == workflow.RunWaitingReview && run.CurrentStepRunID != nil {
+		sr, err := r.Store.GetStepRun(ctx, *run.CurrentStepRunID)
+		if err != nil {
+			return workflow.Run{}, "", err
+		}
+		if sr.Finished() {
+			if err := r.Store.SetRunState(ctx, run.ID, workflow.RunRunning); err != nil {
+				return workflow.Run{}, "", err
+			}
+			run.State = workflow.RunRunning
+		}
+	}
 	return run, "", nil
 }
 
@@ -480,6 +528,27 @@ func (r *Runner) resumeStep(ctx context.Context, run workflow.Run, tk task.Task,
 	if step.Kind == workflow.StepGate {
 		return r.waitGate(ctx, run, step, sr)
 	}
+	// Before anything starts claude again: an attempt may still be running,
+	// and two processes on one session would do the step twice.
+	earlier, err := r.recover(ctx, run, sr)
+	if err != nil {
+		return workflow.StepRun{}, err
+	}
+	if fin, err := r.Store.GetStepRun(ctx, sr.ID); err != nil {
+		return workflow.StepRun{}, err
+	} else if fin.Finished() {
+		return r.settle(ctx, run, tk, step, fin, earlier.Result, nil, earlier.Nudged)
+	}
+	// A runner that died between creating the step run and recording where
+	// it logs.
+	if sr.LogPath == "" {
+		if sr.LogPath, err = agent.StepLogPath(run.ID, sr.ID); err != nil {
+			return workflow.StepRun{}, err
+		}
+		if err := r.Store.SetStepRunLogPath(ctx, sr.ID, sr.LogPath); err != nil {
+			return workflow.StepRun{}, err
+		}
+	}
 	if retryReason != "" {
 		if sr, err = r.refreshSettings(ctx, run, step, sr); err != nil {
 			return workflow.StepRun{}, err
@@ -493,9 +562,13 @@ func (r *Runner) resumeStep(ctx context.Context, run workflow.Run, tk task.Task,
 
 	prompt := ResumePrompt
 	if retryReason == "" {
-		if res, ok := loggedResult(sr.LogPath); ok {
+		res, ok := earlier.Result, earlier.Found
+		if !ok {
+			res, ok = loggedResult(sr.LogPath, earlier.LogOffset)
+		}
+		if ok && !res.NoSession {
 			r.logf("run %d: step %q had already finished; recording its result", run.ID, step.Name)
-			return r.settle(ctx, run, tk, step, sr, res, nil, false)
+			return r.settle(ctx, run, tk, step, sr, res, nil, earlier.Nudged)
 		}
 	} else {
 		edges, err := r.Store.OutgoingEdges(ctx, step.ID)
@@ -511,6 +584,36 @@ func (r *Runner) resumeStep(ctx context.Context, run workflow.Run, tk task.Task,
 	}
 	r.logf("run %d: step %q could not be resumed (%v); starting it over", run.ID, step.Name, err)
 	return r.startOver(ctx, run, tk, step, sr)
+}
+
+// recover waits out, or reads, what an earlier runner's attempt at sr
+// left, honouring a pause or cancel written meanwhile. It is zero for an
+// Exec whose processes end with their runner.
+func (r *Runner) recover(ctx context.Context, run workflow.Run, sr workflow.StepRun) (Recovery, error) {
+	rec, ok := r.Exec.(Recoverer)
+	if !ok {
+		return Recovery{}, nil
+	}
+	stepCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	interrupted := make(chan workflow.RunState, 1)
+	go r.watchRun(stepCtx, run.ID, func(st workflow.RunState) {
+		interrupted <- st
+		cancel()
+	})
+	got, err := rec.Recover(stepCtx, StepExec{Run: run, StepRun: sr, TaskID: run.TaskID})
+	cancel()
+	select {
+	case st := <-interrupted:
+		r.logf("run %d: stopped an earlier attempt: run %s", run.ID, st)
+		_ = r.Store.SetSessionStatus(ctx, sr.SessionExternalID, task.SessionEnded)
+		return Recovery{}, errInterrupted
+	default:
+	}
+	if ctx.Err() != nil {
+		return Recovery{}, ctx.Err()
+	}
+	return got, err
 }
 
 // refreshSettings brings a step run's model, permission mode and advisor
@@ -597,7 +700,7 @@ func (r *Runner) execStep(ctx context.Context, run workflow.Run, tk task.Task, s
 	// effort, like the 'ended' written after the process for the same
 	// reason: a hook (Stop, SessionEnd) landing later overwrites it.
 	_ = r.Store.SetSessionStatus(ctx, sr.SessionExternalID, task.SessionWorking)
-	res, runErr := r.Exec.Run(stepCtx, StepExec{Run: run, StepRun: sr, TaskID: tk.ID, Prompt: prompt, Resume: resume})
+	res, runErr := r.Exec.Run(stepCtx, StepExec{Run: run, StepRun: sr, TaskID: tk.ID, Prompt: prompt, Resume: resume, Nudged: nudged})
 	cancel()
 	// Best effort: the SessionEnd hook normally did this already, but a
 	// killed step may not have got that far.
@@ -647,7 +750,7 @@ func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, ste
 		return fin, nil
 	}
 
-	if !res.Found {
+	if !res.Found || res.NoSession {
 		if runErr == nil {
 			runErr = agent.ErrNoResult
 		}
@@ -708,6 +811,7 @@ func (r *Runner) waitGate(ctx context.Context, run workflow.Run, step workflow.S
 		case <-ctx.Done():
 			return workflow.StepRun{}, ctx.Err()
 		case <-ticker.C:
+		case <-r.Wake:
 		}
 		fin, err := r.Store.GetStepRun(ctx, sr.ID)
 		if err != nil {
@@ -747,6 +851,7 @@ func (r *Runner) watchRun(ctx context.Context, runID int64, stop func(workflow.R
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-r.Wake:
 		}
 		cur, err := r.Store.GetRun(ctx, runID)
 		if err != nil {
@@ -849,10 +954,11 @@ func (r *Runner) logf(format string, args ...any) {
 	fmt.Fprintf(r.Log, time.Now().Format("15:04:05")+" "+format+"\n", args...)
 }
 
-// loggedResult reads the result event out of a step's existing log, for
-// a step whose runner died after claude finished but before the outcome
-// was recorded. A missing or unreadable log is simply no result.
-func loggedResult(logPath string) (agent.HeadlessResult, bool) {
+// loggedResult reads the result event out of a step's existing log from
+// offset, for a step whose runner died after claude finished but before
+// the outcome was recorded. A missing or unreadable log is simply no
+// result.
+func loggedResult(logPath string, offset int64) (agent.HeadlessResult, bool) {
 	if logPath == "" {
 		return agent.HeadlessResult{}, false
 	}
@@ -861,6 +967,9 @@ func loggedResult(logPath string) (agent.HeadlessResult, bool) {
 		return agent.HeadlessResult{}, false
 	}
 	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return agent.HeadlessResult{}, false
+	}
 	res, err := agent.ParseStream(f)
 	if err != nil || !res.Found {
 		return agent.HeadlessResult{}, false

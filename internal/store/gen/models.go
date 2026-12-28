@@ -35,6 +35,21 @@ type ApiRequest struct {
 	FinishedAt sql.NullString
 }
 
+type Approval struct {
+	ID         int64
+	Kind       string
+	RunID      int64
+	StepRunID  int64
+	TaskID     int64
+	Title      string
+	Detail     string
+	OptionID   string
+	Message    string
+	DeviceID   string
+	CreatedAt  string
+	AnsweredAt sql.NullString
+}
+
 type LogEntry struct {
 	ID        int64
 	TaskID    sql.NullInt64

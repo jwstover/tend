@@ -141,7 +141,7 @@ func TestRunRealClaudeHandsOffReview(t *testing.T) {
 		t.Errorf("ship step run = %+v, want it fed the review's deliverable", srs[2])
 	}
 	// Both attempts, if there were two, went to one log file.
-	if res, ok := loggedResult(rev.LogPath); !ok || res.SessionID != rev.SessionExternalID {
+	if res, ok := loggedResult(rev.LogPath, 0); !ok || res.SessionID != rev.SessionExternalID {
 		t.Errorf("review log %s: result %+v, want the review session's own result", rev.LogPath, res)
 	}
 	if strings.Contains(log.String(), "asked once to hand off") {
