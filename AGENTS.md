@@ -329,7 +329,7 @@ CREATE TABLE task_branches (     -- explicit task <-> branch links (migration 00
   UNIQUE (task_id, repo_path, branch)
 );                                 -- TODO(owner): merge-base + head SHAs, so a merged branch's diff stays viewable.
 
-CREATE TABLE api_requests (      -- every change asked of the daemon, saved before it acts (migration 00022, §8 "The daemon").
+CREATE TABLE api_requests (      -- every change asked of the daemon, saved before it acts (migration 00024, §8 "The daemon").
   device_id TEXT NOT NULL DEFAULT '',  -- paired device that sent it (tend task #341); '' = this machine
   request_id TEXT NOT NULL,            -- chosen by the client; PRIMARY KEY (device_id, request_id)
   method, params TEXT NOT NULL,        -- params as canonical JSON
