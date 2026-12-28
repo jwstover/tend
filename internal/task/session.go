@@ -8,6 +8,17 @@ import (
 // ErrSessionNotFound is returned when no session has the given id.
 var ErrSessionNotFound = errors.New("session not found")
 
+// ErrPromptBusy is a prompt for a session that has one unfinished.
+var ErrPromptBusy = errors.New("the session is still working on the last prompt")
+
+// ErrPermissionNotFound is returned when no permission request has the
+// given id.
+var ErrPermissionNotFound = errors.New("permission request not found")
+
+// ErrSessionChanged is a write refused because the session's agent was
+// closed or replaced meanwhile.
+var ErrSessionChanged = errors.New("the session changed meanwhile")
+
 // SessionStatus is what tend last observed about a Claude Code session's
 // own state. It is a cache of something watched from outside the
 // process, not a workflow the user moves a row through — which is why
@@ -88,6 +99,82 @@ type Session struct {
 	StartedAt       time.Time
 	LastActiveAt    time.Time
 	StepRunID       *int64
+
+	// Agent names the agent of a session the daemon runs over ACP, and is
+	// empty for every other one. The fields below belong to those.
+	Agent string
+	// Model and Mode are what the agent last confirmed.
+	Model string
+	Mode  string
+	// StartedBy is the paired device that started it, "" for this machine.
+	StartedBy string
+	// Holder is the request id of the holder keeping the agent, "" when
+	// none is running: the session has ended, or was closed while idle and
+	// is resumed by the next prompt.
+	Holder string
+	// LogOffset is how far the holder's log has been applied.
+	LogOffset int64
+	// Error is why it last stopped, when nobody asked it to.
+	Error string
+	// Prompted reports that the agent has taken a prompt: until then it
+	// has nothing to resume.
+	Prompted bool
+	// Unrecapped reports turns since the last recap.
+	Unrecapped bool
+	// Ending reports that the session was asked to stop.
+	Ending bool
+}
+
+// PromptState is how far a prompt for an ACP session has got.
+type PromptState string
+
+// The prompt states. A prompt is queued until the agent is sent it, then
+// taken until the turn ends.
+const (
+	PromptQueued PromptState = "queued"
+	PromptTaken  PromptState = "taken"
+	PromptDone   PromptState = "done"
+	PromptFailed PromptState = "failed"
+)
+
+// SessionPrompt is a prompt accepted for an ACP session.
+type SessionPrompt struct {
+	ID        int64
+	SessionID int64
+	DeviceID  string
+	RequestID string
+	Text      string
+	State     PromptState
+	// Cancel asks for the turn to be interrupted.
+	Cancel bool
+}
+
+// PermissionOption is one way to answer a permission request.
+type PermissionOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+}
+
+// PermissionCancelled is the answer of a permission request that was
+// withdrawn: by an interrupt, by the agent, or with its session.
+const PermissionCancelled = "cancelled"
+
+// SessionPermission is a tool permission an agent asked for.
+type SessionPermission struct {
+	ID        int64
+	SessionID int64
+	// Holder and RPCID name the request: an agent's ids are unique only
+	// for one process.
+	Holder  string
+	RPCID   string
+	Title   string
+	Detail  string
+	Options []PermissionOption
+	// Answer is the option chosen, "" while open.
+	Answer     string
+	DeviceID   string
+	CreatedAt  time.Time
+	AnsweredAt *time.Time
 }
 
 // TaskSession is a Session together with the title and state of the task

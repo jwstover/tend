@@ -15,11 +15,16 @@ type Querier interface {
 	AddDependency(ctx context.Context, arg AddDependencyParams) error
 	AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams) error
 	AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams) (int64, error)
+	AnswerSessionPermission(ctx context.Context, arg AnswerSessionPermissionParams) (int64, error)
 	// Appends text as a new paragraph: an empty body just becomes the text,
 	// otherwise trailing whitespace is trimmed and a blank line separates the
 	// old body from the new text. Done in SQL so the append is atomic.
 	AppendTaskBody(ctx context.Context, arg AppendTaskBodyParams) error
 	AttachTag(ctx context.Context, arg AttachTagParams) error
+	CancelSessionPermissions(ctx context.Context, sessionID int64) error
+	// A prompt the agent has not been sent is dropped; one it has is marked
+	// for the driver to interrupt.
+	CancelSessionPrompts(ctx context.Context, sessionID int64) error
 	// Compare-and-swap for starting a runner: only a pending or paused run can
 	// be taken to running, so two runners racing for one run see exactly one
 	// success. Same idiom as ClaimSessionRecap. error is cleared here: a run
@@ -28,8 +33,13 @@ type Querier interface {
 	ClaimSessionRecap(ctx context.Context, externalID string) (int64, error)
 	// Drops everything a task waits on (not what waits on it).
 	ClearDependencies(ctx context.Context, taskID int64) error
+	ClearSessionUnrecapped(ctx context.Context, id int64) error
 	ClearTaskTags(ctx context.Context, taskID int64) error
+	// Releases a session only if nothing has arrived for it meanwhile.
+	CloseIdleSession(ctx context.Context, arg CloseIdleSessionParams) (int64, error)
 	CountInboxTasks(ctx context.Context, projectID interface{}) (int64, error)
+	// Sessions the daemon runs over ACP (migration 00026).
+	CreateAgentSession(ctx context.Context, arg CreateAgentSessionParams) (AgentSession, error)
 	// The child's project is read off the parent rather than passed in: a
 	// sub-task sitting in a different project from its parent is incoherent,
 	// and doing it in one statement keeps AddChild a single round trip.
@@ -90,16 +100,23 @@ type Querier interface {
 	DeleteTask(ctx context.Context, id int64) error
 	DeleteWorkflow(ctx context.Context, id int64) error
 	DueSchedules(ctx context.Context, nextRunAt string) ([]Schedule, error)
+	// session.stop: a running one is wound down by its driver, a closed one
+	// ends at once.
+	EndSession(ctx context.Context, id int64) (int64, error)
 	// SetRunState for the failed state, recording why in the same statement
 	// so a run can never read as failed for no reason. Same terminal-is-final
 	// WHERE as SetRunState; the caller turns zero rows into ErrRunEnded.
 	FailRun(ctx context.Context, arg FailRunParams) (int64, error)
+	FailSessionPrompts(ctx context.Context, sessionID int64) error
 	FinishRequest(ctx context.Context, arg FinishRequestParams) (int64, error)
 	// One-shot handoff: only an unfinished step run takes an outcome, so a
 	// second finish_step call affects zero rows and the first outcome stands.
 	FinishStepRun(ctx context.Context, arg FinishStepRunParams) (int64, error)
+	GetAgentSession(ctx context.Context, id int64) (AgentSession, error)
+	GetAgentSessionByStartRequest(ctx context.Context, startRequest string) (AgentSession, error)
 	GetApproval(ctx context.Context, id int64) (Approval, error)
 	GetLastFinishedStepDeliverable(ctx context.Context, runID int64) (string, error)
+	GetOpenSessionPrompt(ctx context.Context, sessionID int64) (SessionPrompt, error)
 	GetPreviousScheduledRun(ctx context.Context, arg GetPreviousScheduledRunParams) (WorkflowRun, error)
 	GetProject(ctx context.Context, id int64) (Project, error)
 	GetProjectByName(ctx context.Context, name string) (Project, error)
@@ -110,6 +127,9 @@ type Querier interface {
 	GetScheduleByName(ctx context.Context, name string) (Schedule, error)
 	GetScheduleLastRunForTx(ctx context.Context, id int64) (WorkflowRun, error)
 	GetSessionByExternalID(ctx context.Context, externalID string) (AgentSession, error)
+	GetSessionPermission(ctx context.Context, id int64) (SessionPermission, error)
+	GetSessionPermissionByRPC(ctx context.Context, arg GetSessionPermissionByRPCParams) (SessionPermission, error)
+	GetSessionPromptByRequest(ctx context.Context, arg GetSessionPromptByRequestParams) (SessionPrompt, error)
 	GetSetting(ctx context.Context, key string) (string, error)
 	GetStep(ctx context.Context, id int64) (WorkflowStep, error)
 	GetStepRun(ctx context.Context, id int64) (WorkflowStepRun, error)
@@ -117,7 +137,12 @@ type Querier interface {
 	GetTaskBranch(ctx context.Context, arg GetTaskBranchParams) (TaskBranch, error)
 	GetWorkflow(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByName(ctx context.Context, name string) (Workflow, error)
+	// After a queued prompt is dropped there may be nothing left to do.
+	IdleUnpromptedSession(ctx context.Context, id int64) error
 	InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error)
+	InsertSessionPermission(ctx context.Context, arg InsertSessionPermissionParams) (int64, error)
+	// Only for the agent the caller saw, one unfinished prompt at a time.
+	InsertSessionPrompt(ctx context.Context, arg InsertSessionPromptParams) (int64, error)
 	// OR IGNORE so linking a branch that is already linked is a no-op; the
 	// store reads the row back either way.
 	LinkBranch(ctx context.Context, arg LinkBranchParams) error
@@ -132,6 +157,7 @@ type Querier interface {
 	// as small as the user's own task graph, so walking it in Go is cheaper
 	// to reason about than a recursive CTE sqlc cannot parse anyway.
 	ListAllDependencies(ctx context.Context) ([]ListAllDependenciesRow, error)
+	ListAllSessions(ctx context.Context) ([]AgentSession, error)
 	// Batch load for the list view: one query for every visible row's tags,
 	// collapsed into a map[taskID][]string, rather than N+1 per-row queries.
 	// Same idiom as ListChildCounts.
@@ -151,6 +177,7 @@ type Querier interface {
 	ListEdgesForWorkflow(ctx context.Context, workflowID int64) ([]WorkflowEdge, error)
 	ListEdgesFromStep(ctx context.Context, fromStepID int64) ([]WorkflowEdge, error)
 	ListEventsBetween(ctx context.Context, arg ListEventsBetweenParams) ([]TaskEvent, error)
+	ListHeldSessions(ctx context.Context) ([]AgentSession, error)
 	ListInboxTasks(ctx context.Context, projectID interface{}) ([]Task, error)
 	ListLiveTasks(ctx context.Context, projectID interface{}) ([]Task, error)
 	// Like ListLiveTasks but also surfaces completed (done) tasks, canceled tasks and
@@ -164,6 +191,7 @@ type Querier interface {
 	// Open means answerable: its run is parked at that very gate. run_id 0
 	// lists every run's.
 	ListOpenApprovals(ctx context.Context, runID int64) ([]Approval, error)
+	ListOpenSessionPermissions(ctx context.Context, sessionID interface{}) ([]SessionPermission, error)
 	// Every task not yet closed (done or canceled), in every project and at any depth: the
 	// candidate list for the TUI's dependency picker. A closed task cannot
 	// usefully block anything, so it is left out; someday and snoozed tasks
@@ -210,6 +238,8 @@ type Querier interface {
 	// Columns are enumerated rather than written as w.* so this query
 	// survives a non-ASCII comment slipping in.
 	ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
+	MarkSessionPrompted(ctx context.Context, id int64) error
+	MarkSessionTurn(ctx context.Context, id int64) error
 	PruneRequests(ctx context.Context, finishedAt sql.NullString) (int64, error)
 	// Back to pending for the daemon to pick up (run.resume, run.retry). error
 	// is kept, unlike every other move: it is how the runner that claims a
@@ -219,6 +249,7 @@ type Querier interface {
 	// Half of Store.DeleteProject's transaction: project_id carries no foreign
 	// key (see 00007's comment), so orphan prevention is explicit here.
 	ReassignProjectTasks(ctx context.Context, arg ReassignProjectTasksParams) error
+	ReleaseSession(ctx context.Context, arg ReleaseSessionParams) (int64, error)
 	RelinkBranch(ctx context.Context, arg RelinkBranchParams) (int64, error)
 	RemoveDependency(ctx context.Context, arg RemoveDependencyParams) error
 	RenameProject(ctx context.Context, arg RenameProjectParams) error
@@ -236,6 +267,10 @@ type Querier interface {
 	// of the three fields. instr, not LIKE, so a typed % or _ is literal.
 	// Title hits sort first, then newest.
 	SearchTasks(ctx context.Context, arg SearchTasksParams) ([]Task, error)
+	SetAgentSessionError(ctx context.Context, arg SetAgentSessionErrorParams) error
+	SetAgentSessionExternalID(ctx context.Context, arg SetAgentSessionExternalIDParams) error
+	SetAgentSessionOptions(ctx context.Context, arg SetAgentSessionOptionsParams) (int64, error)
+	SetAgentSessionStatus(ctx context.Context, arg SetAgentSessionStatusParams) (int64, error)
 	SetApprovalDevice(ctx context.Context, arg SetApprovalDeviceParams) error
 	SetProjectArchived(ctx context.Context, arg SetProjectArchivedParams) error
 	// '' clears the default working directory; see migration 00010.
@@ -257,6 +292,8 @@ type Querier interface {
 	// this write moves status_updated_at first, so this UPDATE affects zero
 	// rows and the hook's own status is left standing.
 	SetSessionEndedIfUnchanged(ctx context.Context, arg SetSessionEndedIfUnchangedParams) (int64, error)
+	// A new holder reads its log from the start.
+	SetSessionHolder(ctx context.Context, arg SetSessionHolderParams) (int64, error)
 	// The other half of the poller's CAS pair: takes 'working' back down when
 	// a later tick no longer sees working chrome. Without this, a 'working'
 	// write that raced a Stop hook's own write within the same
@@ -269,7 +306,10 @@ type Querier interface {
 	// this UPDATE affects zero rows, leaving the hook's fresher status
 	// (idle, blocked, ended -- whatever it set) standing untouched.
 	SetSessionIdleIfUnchanged(ctx context.Context, arg SetSessionIdleIfUnchangedParams) (int64, error)
+	SetSessionLabelByID(ctx context.Context, arg SetSessionLabelByIDParams) error
+	SetSessionLogOffset(ctx context.Context, arg SetSessionLogOffsetParams) (int64, error)
 	SetSessionNeedsRecap(ctx context.Context, arg SetSessionNeedsRecapParams) error
+	SetSessionPromptState(ctx context.Context, arg SetSessionPromptStateParams) (int64, error)
 	// status_updated_at uses strftime with %f (millisecond precision), not
 	// plain datetime('now') (whole-second precision), because it doubles as
 	// the freshness token section 8.3's poller CAS compares against

@@ -353,6 +353,15 @@ func (h *Holder) Alive() bool {
 	return errors.Is(syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
 }
 
+// LogSize is how much has been logged so far.
+func (h *Holder) LogSize() (int64, error) {
+	info, err := os.Stat(inDir(h.dir, logFile))
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
 // Stderr is where the agent's recent stderr is, for saying why it failed.
 func (h *Holder) Stderr() string { return inDir(h.dir, stderrFile) }
 

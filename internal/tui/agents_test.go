@@ -462,3 +462,39 @@ func TestAgentsViewInteractivePaneShowsTask(t *testing.T) {
 		}
 	}
 }
+
+// A session the daemon runs over ACP has no terminal: `r` must not start a
+// claude on its transcript, and `dd` stops it through the daemon.
+func TestAgentsViewDaemonSession(t *testing.T) {
+	ctx := context.Background()
+	killed := stubKillSession(t)
+	m, s := wideApp(t)
+	resetDaemon(t, s)
+	tk, err := s.AddTask(ctx, "fix the bug")
+	if err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+	sess, err := s.CreateAgentSession(ctx, task.Session{
+		TaskID: tk.ID, ExternalID: "ext-acp", Cwd: "/tmp/work", Label: "over acp",
+		Agent: "codex", Holder: "h", Status: task.SessionIdle,
+	}, "s-1", nil)
+	if err != nil {
+		t.Fatalf("CreateAgentSession: %v", err)
+	}
+	m = drive(t, m, refreshMsg{})
+	m = enterAgents(t, m)
+
+	m = drive(t, m, keyPress('r'))
+	if a := m.(app); a.status.text != daemonSessionText {
+		t.Errorf("status after r = %q, want %q", a.status.text, daemonSessionText)
+	}
+
+	m = drive(t, m, keyPress('d'))
+	drive(t, m, keyPress('d'))
+	if got := testDaemon.named("stop-session"); len(got) != 1 || got[0].runID != sess.ID {
+		t.Errorf("stop calls = %v, want one for session %d", got, sess.ID)
+	}
+	if len(*killed) != 0 {
+		t.Errorf("a daemon session reached tmux: %v", *killed)
+	}
+}

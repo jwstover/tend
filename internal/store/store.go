@@ -1106,6 +1106,16 @@ func sessionToDomain(row gen.AgentSession) (task.Session, error) {
 		StartedAt:       started,
 		LastActiveAt:    lastActive,
 		StepRunID:       nullInt64(row.WorkflowStepRunID),
+		Agent:           row.Agent,
+		Model:           row.Model,
+		Mode:            row.Mode,
+		StartedBy:       row.StartedBy,
+		Holder:          row.Holder,
+		LogOffset:       row.LogOffset,
+		Error:           row.Error,
+		Prompted:        row.Prompted != 0,
+		Unrecapped:      row.Unrecapped != 0,
+		Ending:          row.Ending != 0,
 	}, nil
 }
 

@@ -574,6 +574,13 @@ func (a app) killSelectedAgent() tea.Cmd {
 		return a.mutate(flash{kind: flashDone, text: "marked ended — close its terminal in " + sess.Host},
 			func() error { return a.store.SetSessionStatus(a.ctx, sess.ExternalID, task.SessionEnded) })
 	}
+	if sess.Agent != "" {
+		if sess.Status == task.SessionEnded {
+			return statusCmd(flash{text: "session already ended"})
+		}
+		return a.mutate(flash{kind: flashDone, text: "stopping " + sess.Label},
+			func() error { return a.runs.StopSession(a.ctx, sess.ID) })
+	}
 	if sess.Headless() {
 		if row.run != nil && !row.run.State.Terminal() && row.run.State != workflow.RunPaused {
 			runID := row.run.ID
