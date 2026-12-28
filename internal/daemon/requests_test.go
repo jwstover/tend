@@ -500,7 +500,7 @@ func TestStoppingLeavesARunningActionToBeChecked(t *testing.T) {
 	if err := other.Stop(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	<-first
+	t.Logf("the call cut off by the stop: %v", <-first)
 	res, err := call(t, c, methodOutside, params)
 	e.track(e.pid())
 	if err != nil || res.Name != "slow" || effects(e.db, string(id)) != 1 {
