@@ -22,6 +22,17 @@ type AgentSession struct {
 	StatusUpdatedAt   sql.NullString
 	WorkflowStepRunID sql.NullInt64
 	Host              string
+	Agent             string
+	Model             string
+	Mode              string
+	StartedBy         string
+	Holder            string
+	LogOffset         int64
+	Error             string
+	Prompted          int64
+	Unrecapped        int64
+	Ending            int64
+	StartRequest      string
 }
 
 type ApiRequest struct {
@@ -80,6 +91,31 @@ type Schedule struct {
 	NextRunAt     string
 	CreatedAt     string
 	UpdatedAt     string
+}
+
+type SessionPermission struct {
+	ID         int64
+	SessionID  int64
+	Holder     string
+	RpcID      string
+	Title      string
+	Detail     string
+	Options    string
+	OptionID   string
+	DeviceID   string
+	CreatedAt  string
+	AnsweredAt sql.NullString
+}
+
+type SessionPrompt struct {
+	ID        int64
+	SessionID int64
+	DeviceID  string
+	RequestID string
+	Body      string
+	State     string
+	Cancel    int64
+	CreatedAt string
 }
 
 type Setting struct {
