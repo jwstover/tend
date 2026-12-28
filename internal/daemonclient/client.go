@@ -321,7 +321,9 @@ func daemonCommand(dbPath string) (*exec.Cmd, error) {
 	return exec.Command(exe, "--db", dbPath, "daemon"), nil
 }
 
-func requestID() api.RequestID {
+// NewRequestID makes the request_id of a change. A caller keeps it to send
+// the same change again after ErrDisconnected, and gets the first result.
+func NewRequestID() api.RequestID {
 	var b [16]byte
 	_, _ = rand.Read(b[:]) // never fails
 	return api.RequestID(hex.EncodeToString(b[:]))
@@ -386,7 +388,7 @@ func (l *link) sayHello(ctx context.Context, opts Options) error {
 
 // shutDown asks the daemon to stop or restart and waits for it to hang up.
 func (l *link) shutDown(ctx context.Context, method string) error {
-	if err := l.call(ctx, method, api.DaemonControlParams{RequestID: requestID()}, nil); err != nil &&
+	if err := l.call(ctx, method, api.DaemonControlParams{RequestID: NewRequestID()}, nil); err != nil &&
 		!errors.Is(err, ErrDisconnected) {
 		return err
 	}

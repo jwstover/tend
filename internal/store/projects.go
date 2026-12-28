@@ -24,7 +24,13 @@ const settingActiveProject = "active_project_id"
 // error. Every multi-statement invariant in this package goes through it:
 // project_id carries no foreign key (see migration 00007), so the writes
 // that stand in for one have to be atomic themselves.
+//
+// A Store with no db is already inside a transaction (see WriteRequest), and
+// fn joins it.
 func (s *Store) inTx(ctx context.Context, fn func(q *gen.Queries) error) error {
+	if s.db == nil {
+		return fn(s.q)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("beginning transaction: %w", err)

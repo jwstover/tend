@@ -93,6 +93,7 @@ type Querier interface {
 	// so a run can never read as failed for no reason. Same terminal-is-final
 	// WHERE as SetRunState; the caller turns zero rows into ErrRunEnded.
 	FailRun(ctx context.Context, arg FailRunParams) (int64, error)
+	FinishRequest(ctx context.Context, arg FinishRequestParams) (int64, error)
 	// One-shot handoff: only an unfinished step run takes an outcome, so a
 	// second finish_step call affects zero rows and the first outcome stands.
 	FinishStepRun(ctx context.Context, arg FinishStepRunParams) (int64, error)
@@ -100,6 +101,7 @@ type Querier interface {
 	GetPreviousScheduledRun(ctx context.Context, arg GetPreviousScheduledRunParams) (WorkflowRun, error)
 	GetProject(ctx context.Context, id int64) (Project, error)
 	GetProjectByName(ctx context.Context, name string) (Project, error)
+	GetRequest(ctx context.Context, arg GetRequestParams) (ApiRequest, error)
 	GetRun(ctx context.Context, id int64) (WorkflowRun, error)
 	GetRunScheduleID(ctx context.Context, id int64) (sql.NullInt64, error)
 	GetSchedule(ctx context.Context, id int64) (Schedule, error)
@@ -113,6 +115,7 @@ type Querier interface {
 	GetTaskBranch(ctx context.Context, arg GetTaskBranchParams) (TaskBranch, error)
 	GetWorkflow(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByName(ctx context.Context, name string) (Workflow, error)
+	InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error)
 	// OR IGNORE so linking a branch that is already linked is a no-op; the
 	// store reads the row back either way.
 	LinkBranch(ctx context.Context, arg LinkBranchParams) error
@@ -193,12 +196,14 @@ type Querier interface {
 	ListTagsForTask(ctx context.Context, taskID int64) ([]string, error)
 	// Oldest link first.
 	ListTaskBranches(ctx context.Context, taskID int64) ([]TaskBranch, error)
+	ListUnfinishedRequests(ctx context.Context) ([]ApiRequest, error)
 	// Comments in this file stay ASCII-only: sqlc v1.31.1 corrupts any query
 	// that uses alias.* when its comment block contains non-ASCII (a
 	// byte-vs-rune offset bug in star expansion; one em dash yields SELECp).
 	// Columns are enumerated rather than written as w.* so this query
 	// survives a non-ASCII comment slipping in.
 	ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
+	PruneRequests(ctx context.Context, finishedAt sql.NullString) (int64, error)
 	// Half of Store.DeleteProject's transaction: project_id carries no foreign
 	// key (see 00007's comment), so orphan prevention is explicit here.
 	ReassignProjectTasks(ctx context.Context, arg ReassignProjectTasksParams) error

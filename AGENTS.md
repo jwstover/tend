@@ -135,8 +135,9 @@ tend/
 │   │   ├── compat.go              #   Breaking(released, current): what would break an older client
 │   │   ├── openrpcgen/            #   the generator `make generate` runs
 │   │   └── released/              #   one vX.Y.Z.json per release, added by the release workflow; never edited
+│   ├── request/                # DOMAIN — a change asked of the daemon as it is saved (`Record`, `State`, `Tx`, `Retention`); zero I/O, stdlib only
 │   ├── wire/                   # I/O EDGE — what daemon and client share: frames and JSON-RPC messages, socket/lock/log paths, peer-uid check (depends on api only)
-│   ├── daemon/                 # I/O EDGE — the node daemon: lock + socket, hello and daemon.*, events, streams (`daemon.go` server, `conn.go` one client's queues)
+│   ├── daemon/                 # I/O EDGE — the node daemon: lock + socket, hello and daemon.*, events, streams, saved requests (`daemon.go` server, `conn.go` one client's queues, `requests.go` actions and recovery)
 │   ├── daemonclient/           # I/O EDGE — the one daemon client for TUI and CLI: autostart, restart of an older daemon, reconnect (`client.go`, `events.go`, `stream.go`, `version.go`)
 │   ├── settings/              # DOMAIN — the registry of user-facing preferences stored in the settings table: zero I/O, stdlib only (`settings.go`: Entry/Kind/Section, Entries/Lookup, Validate)
 │   ├── store/                 # PERSISTENCE — the ONLY place SQL lives.
@@ -145,6 +146,7 @@ tend/
 │   │   ├── gen/                #   sqlc OUTPUT — generated; never hand-edited
 │   │   ├── store.go            #   Store: wraps generated Queries, returns domain types, owns transactions
 │   │   ├── schedules.go          #   schedules CRUD, DueSchedules, ClaimSchedule (the CAS that turns a due schedule into a pending run), StartScheduleNow, ScheduleRunContext
+│   │   ├── requests.go           #   api_requests: Request/SaveRequest/FinishRequest/UnfinishedRequests/PruneRequests, and WriteRequest (a write in the request's own transaction)
 │   │   ├── branches.go          #   task_branches: LinkBranch/UnlinkBranch/TaskBranches/RelinkBranch
 │   │   ├── projects.go / tags.go / dependencies.go / workflows.go   #   per-area Store methods (dependencies.go: AddDependency with the cycle check, Blockers/Blocking, BlockerCounts; workflows.go: definitions, runs, step runs, ClaimRun, FinishStepRun, …)
 │   │   └── watch.go            #   Watcher: PRAGMA data_version poller behind the TUI's live reload
@@ -241,6 +243,7 @@ cli ──┬──→ store ──→ task, workflow ──→ (nothing)
       ├──→ agent   (process control: claude/tmux, hook parsing, session-id/mcp-config generation)
       ├──→ daemonclient ──→ wire ──→ api   (starts and talks to the daemon; `tend daemon` itself is served by daemon, wired in main)
       ├──→ api     (the daemon API's types and schema; depends on nothing)
+      ├──→ request (the saved-request record, shared by store and daemon; depends on nothing)
       ├──→ settings (preference registry + validation; depends on nothing, may import vcs later for the diff-tool presets)
       ├──→ vcs     (git/but diff adapter; depends on nothing)
       ├──→ launchd (the schedule-tick launchd agent: plist + launchctl)
@@ -251,7 +254,7 @@ tui ──┴──→ store, agent, jira, vcs, workflow, usage, runner (Launch/
 ```
 
 - `task` and `workflow` (the two domain packages) know nothing about SQLite, exec, or HTTP. `workflow` is a sibling of `task`, not part of it: a workflow has its own vocabulary (Step, Edge, Run, StepRun) and is bound to a task only per run.
-- `daemon` and `daemonclient` share only `api` and `wire`. `daemon` imports neither `store` nor `cli`: `main` hands it a function that opens the database and returns a `ChangeWatcher`.
+- `daemon` and `daemonclient` share only `api` and `wire`. `daemon` imports neither `store` nor `cli`: `main` hands it a function that opens the database and returns a `daemon.Database` (a `ChangeWatcher` and the `Requests` store).
 - `api` is the wire format of the daemon's API and depends on nothing else in the module; it declares the domain's enums again so the format stays put when the domain moves (`parity_test.go` catches a value it is missing). Its rules: `omitempty` means optional, a pointer field must say it, every method and event says whether it is local only, and a change may only add (`internal/api/api.go`). After editing its types run `make generate`; a test fails while `openrpc.json` is out of date, and another when it breaks a released copy.
 - `store` is the only package that imports the generated SQL code or builds queries; it returns `task.*` and `workflow.*` values.
 - `agent` is the only package that builds `claude`/`tmux` commands or parses Claude Code hook payloads; it never runs a command itself, so it stays testable without a real terminal.
@@ -325,6 +328,16 @@ CREATE TABLE task_branches (     -- explicit task <-> branch links (migration 00
   created_at,
   UNIQUE (task_id, repo_path, branch)
 );                                 -- TODO(owner): merge-base + head SHAs, so a merged branch's diff stays viewable.
+
+CREATE TABLE api_requests (      -- every change asked of the daemon, saved before it acts (migration 00024, §8 "The daemon").
+  device_id TEXT NOT NULL DEFAULT '',  -- paired device that sent it (tend task #341); '' = this machine
+  request_id TEXT NOT NULL,            -- chosen by the client; PRIMARY KEY (device_id, request_id)
+  method, params TEXT NOT NULL,        -- params as canonical JSON
+  state TEXT NOT NULL DEFAULT 'pending'
+    CHECK (state IN ('pending','done','refused','outcome_unknown')),
+  result TEXT NOT NULL DEFAULT '',     -- JSON: the result, or the error
+  created_at, finished_at TEXT         -- a finished row is deleted 30 days after finished_at
+);
 
 CREATE TABLE settings (          -- key/value bag for state that must outlive a TUI process: internal state
   key TEXT PRIMARY KEY,           -- (active_project_id, so a bare-shell `tend add` can read the last TUI selection)
@@ -579,7 +592,7 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
 
 ### The daemon
 
-`tend daemon` (`internal/daemon`) serves the API of `internal/api` on a Unix socket, one process per database. It runs no work yet: `hello`, `daemon.status`/`stop`/`restart`, `events.subscribe`, `stream.credit`/`close`. `run.*` and `approval.*` answer `unsupported` until tend task #329. Saving requests by `request_id` is #328; paired devices are #341 (every connection is `local` today, and access is already checked in the one dispatch function).
+`tend daemon` (`internal/daemon`) serves the API of `internal/api` on a Unix socket, one process per database. It runs no work yet: `hello`, `daemon.status`/`stop`/`restart`, `events.subscribe`, `stream.credit`/`close`. `run.*` and `approval.*` answer `unsupported` until tend task #329. Every change is saved by its `request_id` before it is acted on (below); paired devices are #341 (every connection is `local` today, and access is already checked in the one dispatch function).
 
 - **Where it is.** `wire.PathsFor` hashes the database's absolute, symlink-resolved path into `/run/user/<uid>/tend/<hash>.sock` (or `/tmp/tend-<uid>/` without that directory). `$XDG_RUNTIME_DIR` and `$TMPDIR` are deliberately ignored: a shell and launchd must compute the same socket. `/run/user/<uid>` itself comes and goes with login, so clients try both places (`wire.Dial`). The lock, `<db>.daemon.lock` holding the pid, is beside the database, so there is one daemon whichever directory it listens in. The daemon's working directory is the database's. The log is `<db>.daemon.log` beside the database (rotated once at 5MB by the client that starts a daemon).
 - **Only the user.** The directory is 0700 and must be owned by the user, the socket 0600, and both ends check the peer's uid (`SO_PEERCRED` / `LOCAL_PEERCRED`).
@@ -587,6 +600,10 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
 - **Client.** `daemonclient.Dial` connects or spawns `<this executable> --db <path> daemon` in a new session. `daemon.restart` and `daemon.stop` both just exit; the client that asked for a restart spawns the successor from its own executable. A client restarts an older daemon (strictly newer semver, or a newer API when none is shared; never a downgrade, and `(devel)` compares to nothing). `Subscribe` and `Follow` outlast lost connections; a plain `Call` cut off fails with `ErrDisconnected` and is not resent. A subscriber starts a daemon again after `tend daemon stop`.
 - **Protocol details** beyond #322: the frame length is big-endian and counts the body; a stream starts with no credit; a stream frame with no data ends the stream; a heartbeat repeats the last event's `seq`; a failed version negotiation returns the daemon's version and API versions in the error data, after which only `daemon.restart`/`stop` are accepted.
 - **Events and slow readers.** Each connection has one writer: responses, then events, then one 32KB chunk of one stream in turn. Unsent events for the same record collapse to the latest, so publishing never waits. `tasks.changed` comes from `store.Watcher`, polled every 500ms.
+- **Changes happen once** (`internal/daemon/requests.go`, tend task #328). Every method whose parameters have a `request_id` (and every registered `Action`) is refused without one, saved in `api_requests` before anything happens, and answered from that row ever after: a repeat gets the first result or refusal, the same id with other parameters or another method is `invalid`, and calls with one id at the same time wait for the first. A change not yet implemented answers `unsupported` and is not saved.
+  - **Registering one:** `daemon.Options.Actions[method]`, not `Handlers` (which are for reads; a changing method there is refused at start). A `daemon.Action` is either `Write` or `Do` + `Check`. `Write` is for a change to the database alone: it gets `request.Tx`, a `*store.Store` bound to the transaction that also saves the request and its result, which it asserts to an interface of the writes it needs; it must write only through it and return every error. `Do` changes something outside; `Check` answers `Happened` (with the result), `DidNotHappen` (only when it neither happened nor still can) or `CannotTell`. A `*wire.Error` from either is a refusal and is saved; any other error from `Write` saves nothing, and from `Do` asks `Check`.
+  - **After a crash,** the next daemon settles each pending row, oldest first, before it carries out any new change: `Happened` saves the result, `DidNotHappen` calls `Do` then, and anything else (no such action included) saves `outcome_unknown`, ending in the action's `Hint`, and never tries again. A daemon told to stop mid-`Do` leaves the row pending rather than recording a failure. A client that leaves does not cancel its change.
+  - `daemon.stop` and `daemon.restart` are saved too, so a repeat sent to the successor does not stop it. Finished rows are deleted after 30 days. A client keeps one `daemonclient.NewRequestID()` across resends.
 - **Streams.** A handler calls `Call.OpenStream(path, offset, done)`; the writer follows the file until `done` reports true. No method of the daemon opens one yet (`run.log` is #329).
 
 ## 9. Jira integration
