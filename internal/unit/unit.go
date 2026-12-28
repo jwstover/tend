@@ -83,6 +83,13 @@ func Wrap(c *exec.Cmd, name string) (*exec.Cmd, error) {
 	return out, nil
 }
 
+// Active reports whether the scope is running.
+func Active(name string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "--user", "is-active", "--quiet", name).Run() == nil
+}
+
 // Stop stops the scope and everything in it. A scope that is already gone
 // is not an error.
 func Stop(ctx context.Context, name string) error {
