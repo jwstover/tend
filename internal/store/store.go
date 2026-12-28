@@ -23,6 +23,7 @@ import (
 
 	"github.com/jwstover/tend/internal/store/gen"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/transcript"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -50,9 +51,10 @@ const statusTimeLayout = "2006-01-02 15:04:05.000"
 // Store wraps the sqlc-generated Queries, owns the DB handle and
 // transactions, and translates between gen rows and task domain types.
 type Store struct {
-	db  *sql.DB
-	q   *gen.Queries
-	dsn string // the DSN db was opened with; Watch opens its own handle on it
+	db   *sql.DB
+	q    *gen.Queries
+	dsn  string // the DSN db was opened with; Watch opens its own handle on it
+	path string // the database file, which the transcripts are kept beside
 }
 
 // dsnFor builds the driver DSN for a database file: WAL so readers and
@@ -84,7 +86,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("migrating db %s: %w", path, err)
 	}
 
-	return &Store{db: db, q: gen.New(db), dsn: dsn}, nil
+	return &Store{db: db, q: gen.New(db), dsn: dsn, path: path}, nil
 }
 
 // Close closes the underlying database handle.
@@ -590,10 +592,27 @@ func (s *Store) AppendBody(ctx context.Context, id int64, text string) error {
 }
 
 // DeleteTask removes a task. Its sub-tasks cascade away with it (the
-// parent_id foreign key is ON DELETE CASCADE).
+// parent_id foreign key is ON DELETE CASCADE), and so do their sessions,
+// whose transcripts are deleted too.
 func (s *Store) DeleteTask(ctx context.Context, id int64) error {
+	before, err := s.TranscriptNames(ctx)
+	if err != nil {
+		return fmt.Errorf("deleting task %d: %w", id, err)
+	}
 	if err := s.q.DeleteTask(ctx, id); err != nil {
 		return fmt.Errorf("deleting task %d: %w", id, err)
+	}
+	after, err := s.TranscriptNames(ctx)
+	if err != nil {
+		return fmt.Errorf("deleting the transcripts of task %d: %w", id, err)
+	}
+	for name := range before {
+		if after[name] {
+			continue
+		}
+		if err := transcript.Remove(s.path, name); err != nil {
+			return fmt.Errorf("deleting a transcript of task %d: %w", id, err)
+		}
 	}
 	return nil
 }

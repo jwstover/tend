@@ -115,6 +115,7 @@ type Querier interface {
 	GetAgentSession(ctx context.Context, id int64) (AgentSession, error)
 	GetAgentSessionByStartRequest(ctx context.Context, startRequest string) (AgentSession, error)
 	GetApproval(ctx context.Context, id int64) (Approval, error)
+	GetHolderTranscript(ctx context.Context, holder string) (GetHolderTranscriptRow, error)
 	GetLastFinishedStepDeliverable(ctx context.Context, runID int64) (string, error)
 	GetOpenSessionPrompt(ctx context.Context, sessionID int64) (SessionPrompt, error)
 	GetPreviousScheduledRun(ctx context.Context, arg GetPreviousScheduledRunParams) (WorkflowRun, error)
@@ -130,6 +131,8 @@ type Querier interface {
 	GetSessionPermission(ctx context.Context, id int64) (SessionPermission, error)
 	GetSessionPermissionByRPC(ctx context.Context, arg GetSessionPermissionByRPCParams) (SessionPermission, error)
 	GetSessionPromptByRequest(ctx context.Context, arg GetSessionPromptByRequestParams) (SessionPrompt, error)
+	GetSessionPromptDevice(ctx context.Context, arg GetSessionPromptDeviceParams) (string, error)
+	GetSessionTranscript(ctx context.Context, id int64) (GetSessionTranscriptRow, error)
 	GetSetting(ctx context.Context, key string) (string, error)
 	GetStep(ctx context.Context, id int64) (WorkflowStep, error)
 	GetStepRun(ctx context.Context, id int64) (WorkflowStepRun, error)
@@ -162,6 +165,7 @@ type Querier interface {
 	// collapsed into a map[taskID][]string, rather than N+1 per-row queries.
 	// Same idiom as ListChildCounts.
 	ListAllTaskTags(ctx context.Context) ([]ListAllTaskTagsRow, error)
+	ListAllUnfinishedTranscripts(ctx context.Context) ([]string, error)
 	// Batch load for the list view: per task, how many tasks it waits on and
 	// how many of those are still open (not done or canceled). Same idiom as
 	// ListChildCounts -- one query for every visible row, not N+1.
@@ -231,7 +235,9 @@ type Querier interface {
 	ListTagsForTask(ctx context.Context, taskID int64) ([]string, error)
 	// Oldest link first.
 	ListTaskBranches(ctx context.Context, taskID int64) ([]TaskBranch, error)
+	ListTranscriptSessions(ctx context.Context) ([]ListTranscriptSessionsRow, error)
 	ListUnfinishedRequests(ctx context.Context) ([]ApiRequest, error)
+	ListUnfinishedTranscripts(ctx context.Context, sessionID int64) ([]string, error)
 	// Comments in this file stay ASCII-only: sqlc v1.31.1 corrupts any query
 	// that uses alias.* when its comment block contains non-ASCII (a
 	// byte-vs-rune offset bug in star expansion; one em dash yields SELECp).
@@ -365,6 +371,8 @@ type Querier interface {
 	// UPDATE ("relation \"tree\" does not exist") nor a plain SELECT
 	// ("*ast.ResTarget has nil name").
 	SetTasksProject(ctx context.Context, arg SetTasksProjectParams) error
+	SetTranscriptPosition(ctx context.Context, arg SetTranscriptPositionParams) (int64, error)
+	SetTranscriptSize(ctx context.Context, arg SetTranscriptSizeParams) error
 	SetWorkflowDescription(ctx context.Context, arg SetWorkflowDescriptionParams) error
 	TouchSession(ctx context.Context, id int64) error
 	UnlinkBranch(ctx context.Context, arg UnlinkBranchParams) error
