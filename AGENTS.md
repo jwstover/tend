@@ -36,7 +36,7 @@ A fast, keyboard-driven, terminal-native personal task/project tracker for a sin
 
 Concretely, `tend` now does four things:
 
-1. **Tracks tasks.** One local SQLite file, one user, no multi-user sync. A node daemon (tend task #325, design #322) runs the agent workflows (§8, "The daemon"); tracking tasks never needs it. Every task belongs to exactly one **project** (a workspace) and carries zero or more **tags** (labels).
+1. **Tracks tasks.** One local SQLite file, one user, no multi-user sync. A node daemon (tend task #325, design #322) runs the agent workflows and the agent sessions over ACP (§8, "The daemon", "Sessions over ACP"); tracking tasks never needs it. Every task belongs to exactly one **project** (a workspace) and carries zero or more **tags** (labels).
 2. **Manages Claude Code sessions bound to those tasks.** It launches, backgrounds, and resumes `claude` sessions tied to a task (via `tmux`), observes their status, logs a recap when one ends, and exposes the bound task's read/write surface to the running session over MCP.
 3. **Runs multi-step agent workflows on those tasks.** A workflow is a reusable, authored-in-the-TUI graph of steps — headless `claude -p` agent steps and human gates — joined by edges keyed on outcome (`done`, `approve`, `reject`, …). Running one on a task has the daemon drive the steps in turn, hands each step's deliverable to the next, parks at gates, and can be paused, taken over interactively, resumed after a crash, or cancelled — all from the TUI, with every bit of state in the same SQLite file (§8, "Workflows").
 4. **Schedules workflow runs.** A schedule is a cron timer on a workflow run bound to a task: when it is due, `tend schedule tick` has the daemon create an ordinary pending run, so a recurring job (a morning review, a weekly sweep) needs no one at the keyboard. The tick is a one-shot process fired every minute by a launchd agent (`tend schedule install`), with the TUI's own ticker as a backup while it is open (§8, "Schedules").
@@ -147,6 +147,9 @@ tend/
 │   │   ├── client.go              #   Holder.Attach / Conn.Next / Conn.Send — the daemon's end; reads the file once the holder is gone
 │   │   ├── manager.go             #   Manager: Start, Lookup, Find, Recover; Holder.Stop / Remove
 │   │   └── proc.go                #   the process table (/proc, else ps); subreaper_linux.go
+│   ├── acp/                      # the Agent Client Protocol messages tend sends and reads (`acp.go`): pure types, no I/O, stdlib only
+│   ├── acpagent/                 # I/O EDGE — what differs between agents (command, mode, sign-in) and installing the pinned adapters with npm (`agent.go`)
+│   ├── sessionhost/              # the daemon's sessions over ACP (tend task #332, §8): `api.go` (session.*, permissions), `driver.go` (one per holder), `conversation.go` (a holder's log folded), `work.go` (recovery, events), `host.go`
 │   ├── daemonclient/           # I/O EDGE — the one daemon client for TUI and CLI: autostart, restart of an older daemon, reconnect (`client.go`, `events.go`, `stream.go`, `version.go`)
 │   ├── settings/              # DOMAIN — the registry of user-facing preferences stored in the settings table: zero I/O, stdlib only (`settings.go`: Entry/Kind/Section, Entries/Lookup, Validate)
 │   ├── store/                 # PERSISTENCE — the ONLY place SQL lives.
@@ -254,6 +257,8 @@ cli ──┬──→ store ──→ task, workflow ──→ (nothing)
       ├──→ runner ──→ agent, workflow, telemetry, task   (its own Store interface; the one package that *runs* claude/tmux commands)
       ├──→ agent   (process control: claude/tmux, hook parsing, session-id/mcp-config generation)
       ├──→ runhost ──→ runner, daemon, unit (wired in main; its own Store interfaces)
+      ├──→ sessionhost ──→ acp, acpagent, holder, daemon, agent (recap prompt only; wired in main; its own Store interface)
+      ├──→ acpagent (the agents run over ACP; depends on nothing; also behind `tend agent`)
       ├──→ holder ──→ unit, wire   (`tend hold`; the daemon's side is wired in main. Never opens the database)
       ├──→ daemonclient ──→ wire ──→ api   (starts and talks to the daemon; `tend daemon` itself is served by daemon, wired in main)
       ├──→ api     (the daemon API's types and schema; depends on nothing)
@@ -399,6 +404,24 @@ CREATE TABLE agent_sessions (
                                     -- section and agents view can say which step (task.Session.StepRunID; Headless()
                                     -- = step run set AND tmux_session ''). NULL for an ordinary session. SET NULL,
                                     -- not CASCADE: the session and its transcript outlive the run record.
+  -- migration 00026, for sessions the daemon runs over ACP (§8); agent = '' is a tmux or hosted session:
+  agent, model, mode TEXT,          -- 'claude' | 'codex', and what the agent confirmed
+  started_by TEXT,                  -- paired device; '' = this machine
+  holder TEXT, log_offset INTEGER,  -- the holder keeping its agent ('' = none running) and how far its log is applied
+  error TEXT,                       -- why it last failed
+  prompted, unrecapped, ending INTEGER,  -- has had a prompt (only then resumable); turns not yet recapped; stop asked
+  start_request TEXT UNIQUE         -- the session.start that made it
+);
+
+CREATE TABLE session_prompts (      -- a prompt accepted for an ACP session; at most one unfinished per session
+  id, session_id REFERENCES agent_sessions ON DELETE CASCADE, device_id, request_id, body,
+  state TEXT,                       -- queued/taken/done/failed
+  cancel INTEGER, created_at, UNIQUE (device_id, request_id)
+);
+
+CREATE TABLE session_permissions (  -- an agent's permission request; approval id "p<id>", first answer wins
+  id, session_id REFERENCES agent_sessions ON DELETE CASCADE, holder, rpc_id, title, detail,
+  options TEXT, option_id, device_id, created_at, answered_at, UNIQUE (holder, rpc_id)
 );
 
 -- Agent workflows (migration 00009 + 00011/00012/00013): three DEFINITION tables and two RECORD tables.
@@ -544,6 +567,7 @@ Schema in `internal/store/migrations`, queries in `internal/store/queries`, gene
 | `tend schedule install [--print]` / `uninstall` | Write and load (or unload and remove) the launchd agent `com.github.jwstover.tend.schedule-tick` that runs `tend --db <path> schedule tick` every 60s and at load, logging to `schedule.log` beside the database. `--print` prints the plist and installs nothing. macOS only. |
 | `tend workflow run <run-id>` | Hidden. The runner the releases before the daemon hosted in tmux, one per run. Nothing starts it now; `--takeover` re-enters a run a dead runner left. |
 | `tend mcp --task-id <id> [--step-run-id <id>]` | Hidden. Runs tend's MCP server over stdio, bound to one task — spawned by a launched `claude` session, never by the user directly. Task tools: `get_current_task`, `get_task`, `list_subtasks`, `create_task`, `create_subtask`, `set_task_title`, `update_task_body`, `append_task_body`, `set_task_state`, `set_task_project`, `move_task`, `set_task_tags`, `set_task_priority`, `set_task_due`, `get_current_project`, `list_projects`. `--step-run-id` (set by the workflow runner) adds the step tools `get_workflow_step`, `finish_step` and `notify` for that step run. Workflow authoring tools, available to every session regardless of flags: `list_workflows`, `get_workflow`, `create_workflow`, `update_workflow`, `add_workflow_step`, `update_workflow_step`, `set_step_prompt`, `reorder_workflow_steps`, `delete_workflow_step`, `add_workflow_edge`, `delete_workflow_edge` (no `delete_workflow` — that stays in the TUI). Schedule authoring tools, also for every session: `list_schedules`, `create_schedule`, `update_schedule` (name, cron, cwd, `enabled`), `delete_schedule` (no run-now tool — firing a run is the user's call, from the CLI or TUI). Run inspection tools, also available to every session (tend task #327): `list_workflow_runs`, `get_workflow_run`, `get_step_run_usage`. Branch-link tools, also for every session (tend task #793): `link_branch(branch, repo_path?, task_id?)` (`repo_path` defaults to the server's cwd, which is claude's), `unlink_branch`, `list_task_branches`; each returns the task's full link list. |
+| `tend agent` / `tend agent ls` / `tend agent install <claude\|codex> [-y]` | The agents the daemon runs over ACP: whether each can be run (and what to do if not), and installing its pinned adapter with npm into `${XDG_DATA_HOME}/tend/adapters` after asking (§8, "Sessions over ACP"). |
 | `tend agent-hook <event>` | Hidden. Records a Claude Code hook event (session status) against its session — spawned by Claude Code itself via injected `--settings`. |
 | `tend hold <dir>` | Hidden. A holder (§8, "Holders"): runs the one agent `<dir>/spec.json` describes. Started by the daemon; opens no database. |
 | `tend daemon` | Hidden. Serves this database's daemon in the foreground until `daemon.stop` or SIGINT/SIGTERM (`internal/daemon`). Clients start it themselves (§8, "The daemon"). `tend daemon status` / `stop` never start one; `restart` replaces the running one, or starts one, from this program. |
@@ -628,7 +652,7 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
 
 ### The daemon
 
-`tend daemon` (`internal/daemon`) serves the API of `internal/api` on a Unix socket, one process per database. It runs the workflows (above): `hello`, `daemon.status`/`stop`/`restart`, `events.subscribe`, `stream.credit`/`close`, `run.start`/`list`/`get`/`pause`/`resume`/`cancel`/`retry`/`finish_step`/`log` and `approval.list`/`answer`. `Options.Work` is where `runhost` runs, and `Bus` how it publishes `run.changed` and `approval.changed` and hears of database changes. Every change is saved by its `request_id` before it is acted on (below); paired devices are #341 (every connection is `local` today, and access is already checked in the one dispatch function).
+`tend daemon` (`internal/daemon`) serves the API of `internal/api` on a Unix socket, one process per database. It runs the workflows (above): `hello`, `daemon.status`/`stop`/`restart`, `events.subscribe`, `stream.credit`/`close`, `run.start`/`list`/`get`/`pause`/`resume`/`cancel`/`retry`/`finish_step`/`log` `approval.list`/`answer`, and `session.list`/`get`/`start`/`prompt`/`interrupt`/`stop`/`resume`/`set_options` (`sessionhost`, "Sessions over ACP"). `Options.Work` is where `runhost` runs, and `Bus` how it publishes `run.changed` and `approval.changed` and hears of database changes. Every change is saved by its `request_id` before it is acted on (below); paired devices are #341 (every connection is `local` today, and access is already checked in the one dispatch function).
 
 - **Where it is.** `wire.PathsFor` hashes the database's absolute, symlink-resolved path into `/run/user/<uid>/tend/<hash>.sock` (or `/tmp/tend-<uid>/` without that directory). `$XDG_RUNTIME_DIR` and `$TMPDIR` are deliberately ignored: a shell and launchd must compute the same socket. `/run/user/<uid>` itself comes and goes with login, so clients try both places (`wire.Dial`). The lock, `<db>.daemon.lock` holding the pid, is beside the database, so there is one daemon whichever directory it listens in. The daemon's working directory is the database's. The log is `<db>.daemon.log` beside the database (rotated once at 5MB by the client that starts a daemon).
 - **Only the user.** The directory is 0700 and must be owned by the user, the socket 0600, and both ends check the peer's uid (`SO_PEERCRED` / `LOCAL_PEERCRED`).
@@ -644,7 +668,7 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
 
 ### Holders
 
-A holder (`internal/holder`, `tend hold <dir>`; tend tasks #322, #331) keeps one agent alive while the daemon is stopped, killed or replaced. It owns the agent's stdin and stdout and does not understand ACP. Sessions over ACP (#332) are its consumer; until then nothing starts one, and the daemon only looks for them at start.
+A holder (`internal/holder`, `tend hold <dir>`; tend tasks #322, #331) keeps one agent alive while the daemon is stopped, killed or replaced. It owns the agent's stdin and stdout and does not understand ACP. Sessions over ACP (below) are its consumer.
 
 - **The log is the protocol.** Every line crossing either pipe is one record in one append-only log: `< line` from the agent, `> key line` from a daemon, `! {json}` once, last, saying why the session ended (`exited`, `stopped`, `disk_full`, `log_error`, `start_failed`). A daemon attaches at the offset it has applied and saves each `Record.Next` in the same transaction as what it learned. A key already logged is ignored, so resending is safe; seeing the line come back is the receipt. A line is logged before the agent gets it. The newest connection wins; half a line is dropped. A holder that has gone is read from its file, and a log with no end record ends `holder_died`.
 - **Where.** `<db>.holders/<hash of device id and request_id>/` (0700, files 0600): `spec.json`, `pid.json` (pids with start times), `lock` (held for the holder's life: how one is known to live), `log`, `stderr` (the agent's, the last 1MB at most), `holder.log`, `reserve`. The socket is beside the daemon's (`h-<hash>.sock`, 0600, peer uid checked). The environment is never written to disk. A directory runs at most once: the log is created exclusively.
@@ -654,6 +678,16 @@ A holder (`internal/holder`, `tend hold <dir>`; tend tasks #322, #331) keeps one
 - **Ending.** When the agent exits, is stopped or cannot be recorded, the holder kills everything it started (it is a child subreaper on Linux, since agents run commands in sessions of their own). A full disk cuts the half-written record off, gives up the reserve to write the reason, and sends it to a connected daemon even if it cannot be written. Cost does not grow with the log: nothing reads it whole, and it is never trimmed (#322 decision 7).
 - **Deleting.** `Holder.Remove` stops the holder and deletes its directory and socket. Call it once the session has ended and its transcript is saved.
 - **Versions.** `holder.ProtocolVersion` is sent by both ends of a connection and written in the files. Changes may only add (fields a reader ignores, record kinds it skips), and a holder serves every older daemon. `compat_test.go` and `testdata/v1` freeze protocol 1: never edit them.
+
+### Sessions over ACP
+
+A session started through `session.start` (tend task #332) has no terminal: the daemon speaks the Agent Client Protocol to an adapter that runs in a holder. It sits beside the tmux sessions above, which the TUI still launches; both are `agent_sessions` rows, and `agent != ''` marks this kind. No client renders one yet (#334), its transcript is #333's, and workflow steps still use `claude -p` (#335).
+
+- **Agents.** Claude (`claude-agent-acp`) and Codex (`codex-acp`), versions pinned in `internal/acpagent`, installed by `tend agent install` (the daemon cannot ask, so a missing adapter, Node < 22 or CLI is an `agent_unavailable` error saying what to do). Both run the user's own `claude` / `codex` (`CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`) and its login; tend stores no credential, and API keys pass through from the daemon's environment.
+- **Every session** gets the task brief appended to its system prompt and the tend MCP server, whose tools need no approval (`_meta.claudeCode.options.allowedTools` for Claude, `CODEX_CONFIG` for Codex). Model and mode are sent on every start and resume, and a session whose agent does not confirm them is stopped before any prompt. The default mode is the asking one: `default` for Claude, `read-only` for Codex. The row is written once the agent returns its session id.
+- **State is the log plus the database.** One driver per holder folds its log, saves what each record meant with the offset after it, and sends what is wanted: a queued prompt, an answered permission, a cancel. The line's key is its JSON-RPC id, so a daemon that takes over sends nothing twice. A session takes one prompt at a time (`busy` otherwise).
+- **Permissions** are `session_permissions` rows, listed and answered through `approval.*`; the first answer wins and a later one is told it (`already_answered`).
+- **Ending.** `session.stop` interrupts, asks the agent for a recap (logged on the task, and the session's label), ends the session and removes the holder. After 30 idle minutes with no approval waiting the same recap is taken and the holder removed, the session staying `idle`; the next prompt resumes it. A session never prompted has nothing to resume and is made anew. An agent that does not answer is given up on (`Config.AnswerTimeout`, `StopTimeout`, `RecapTimeout`).
 
 ## 9. Jira integration
 
