@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"net"
-	"os"
 	"slices"
 	"sync"
 	"time"
@@ -65,12 +63,9 @@ type event struct {
 }
 
 type stream struct {
-	path   string
-	done   func() bool
-	offset int64 // writer only
-	file   *os.File
+	src    Source
 	credit int64
-	idle   bool // at the end of a file that may still grow
+	idle   bool // at the end of what may still grow
 }
 
 func newConn(ctx context.Context, s *server, nc *net.UnixConn) *conn {
@@ -353,32 +348,16 @@ func (c *conn) writeChunk(buf []byte) (bool, error) {
 			continue
 		}
 		limit := min(int64(len(buf)), st.credit)
-		file := st.file
 		c.mu.Unlock()
 
-		// Asked before reading: a file that was complete then has been read
-		// to its end if the read finds nothing.
-		done := st.done == nil || st.done()
-		n := 0
-		var err error
-		if file == nil {
-			file, err = os.Open(st.path)
-		}
-		if err == nil {
-			n, err = file.ReadAt(buf[:limit], st.offset)
-		}
+		n, done, err := st.src.Read(buf[:limit])
 
 		c.mu.Lock()
 		if c.streams[id] != st { // closed meanwhile
 			c.mu.Unlock()
-			if file != nil {
-				file.Close()
-			}
 			continue
 		}
-		st.file = file
-		missing := file == nil && errors.Is(err, fs.ErrNotExist) // not written yet
-		if err != nil && !errors.Is(err, io.EOF) && !missing {
+		if err != nil {
 			c.mu.Unlock()
 			// Ending the stream would pass a part off as the whole.
 			return false, err
@@ -386,7 +365,6 @@ func (c *conn) writeChunk(buf []byte) (bool, error) {
 		end := false
 		switch {
 		case n > 0:
-			st.offset += int64(n)
 			st.credit -= int64(n)
 		case done:
 			end = true
@@ -408,17 +386,14 @@ func (c *conn) writeChunk(buf []byte) (bool, error) {
 	return false, nil
 }
 
-func (c *conn) openStream(path string, offset int64, done func() bool) (api.StreamResult, error) {
-	if offset < 0 {
-		return api.StreamResult{}, wire.Errorf(api.ErrInvalid, "offset %d is negative", offset)
-	}
+func (c *conn) openSource(src Source) (api.StreamResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.streams) >= maxStreams {
 		return api.StreamResult{}, wire.Errorf(api.ErrBusy, "too many open streams")
 	}
 	c.lastStream++
-	c.streams[c.lastStream] = &stream{path: path, offset: offset, done: done}
+	c.streams[c.lastStream] = &stream{src: src}
 	c.order = append(c.order, c.lastStream)
 	return api.StreamResult{Stream: c.lastStream}, nil
 }
@@ -445,9 +420,7 @@ func (c *conn) removeStream(id uint32) {
 	if st == nil {
 		return
 	}
-	if st.file != nil {
-		st.file.Close()
-	}
+	_ = st.src.Close()
 	delete(c.streams, id)
 	if i := slices.Index(c.order, id); i >= 0 {
 		c.order = slices.Delete(c.order, i, i+1)
