@@ -32,6 +32,7 @@ type RunControl interface {
 	FinishStep(ctx context.Context, id int64, outcome, deliverable string) error
 	Decide(ctx context.Context, id int64, outcome, message string) error
 	Driving(ctx context.Context, id int64) (bool, error)
+	StopSession(ctx context.Context, id int64) error
 	FollowLog(ctx context.Context, id, stepRunID, offset int64) io.ReadCloser
 	Close() error
 }

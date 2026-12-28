@@ -304,6 +304,11 @@ func (a app) abandonLaunchCmd(msg sessionFinishedMsg, status flash) tea.Cmd {
 	})
 }
 
+// daemonSessionText is the flash for a session the daemon runs over ACP,
+// which has no terminal to join.
+// TODO(owner): join it in the chat view (tend task #334).
+const daemonSessionText = "this session runs in the tend daemon — it has no terminal to join yet"
+
 // resumeSessionCmd reopens an existing session in its stored directory.
 // It snapshots the transcript's current line count before handing off
 // the terminal — recorded on the resulting msg as `since` — so a later
@@ -340,6 +345,11 @@ func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel stri
 		// Its terminal is the host's: a resume here would be a second
 		// claude on the same transcript.
 		return statusCmd(flash{text: hostedText(sess)})
+	}
+	if sess.Agent != "" {
+		// Its conversation is the daemon's: a claude here would be a
+		// second one on the same transcript, and Codex is not claude.
+		return statusCmd(flash{text: daemonSessionText})
 	}
 	if err := agent.CheckInstalled(); err != nil {
 		return errCmd(err)

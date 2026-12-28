@@ -649,8 +649,7 @@ func (d *driver) change(ctx context.Context) (done bool, err error) {
 	}
 	sess, err := d.h.store.GetSession(ctx, d.setup.sessionID)
 	if err != nil {
-		finish(err)
-		return true, nil
+		return finish(err)
 	}
 	// Both are sent, so that both are confirmed again.
 	for _, option := range []struct{ suffix, id, want, have string }{

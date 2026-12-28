@@ -34,6 +34,10 @@ type fakeDaemon struct {
 	calls   []daemonCall
 }
 
+func (f *fakeDaemon) StopSession(_ context.Context, id int64) error {
+	return f.note("stop-session", id, false)
+}
+
 // sentOn reports whether the run was told to go on: resumed, or its step
 // finished by hand.
 func (f *fakeDaemon) sentOn(runID int64) bool {
