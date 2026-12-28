@@ -56,6 +56,20 @@ func TestParseQuota(t *testing.T) {
 			wantWeek:    &QuotaLimit{Label: "week (all models)", Percent: 6, Resets: "Sep 17, 11pm (America/New_York)"},
 		},
 		{
+			// Captured from claude 2.1.358, which added how far into the
+			// window the account is ahead of the reset clause.
+			name: "elapsed clause before reset",
+			result: "Current session: 53% used · 4h 9m of 5h · resets Dec 28, 3pm (America/New_York)\n" +
+				"Current week (all models): 4% used · day 4 of 7 · resets Dec 31, 10pm (America/New_York)",
+			wantSession: &QuotaLimit{Label: "session", Percent: 53, Resets: "Dec 28, 3pm (America/New_York)"},
+			wantWeek:    &QuotaLimit{Label: "week (all models)", Percent: 4, Resets: "Dec 31, 10pm (America/New_York)"},
+		},
+		{
+			name:        "unknown clause, no reset",
+			result:      "Current session: 53% used · something new",
+			wantSession: &QuotaLimit{Label: "session", Percent: 53},
+		},
+		{
 			name:        "session only",
 			result:      "Current session: 100% used · resets 4pm",
 			wantSession: &QuotaLimit{Label: "session", Percent: 100, Resets: "4pm"},

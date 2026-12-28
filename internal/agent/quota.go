@@ -87,8 +87,23 @@ func FetchQuota(ctx context.Context) (Quota, error) {
 
 // quotaLine matches one limit line of `/usage`'s text, e.g.
 //
-//	Current session: 48% used · resets Sep 15, 3:30pm (America/New_York)
-var quotaLine = regexp.MustCompile(`^Current ([^:]+):\s*(\d+)% used(?:\s*·\s*resets\s+(.+))?$`)
+//	Current session: 53% used · 4h 9m of 5h · resets Dec 28, 3pm (America/New_York)
+//
+// What follows "used" is captured whole and left to resetText: claude has
+// added clauses there between versions, and an unknown one must not cost
+// the percentage.
+var quotaLine = regexp.MustCompile(`^Current ([^:]+):\s*(\d+)% used\b(.*)$`)
+
+// resetText picks the "resets …" clause out of a limit line's
+// ·-separated tail, "" when there is none.
+func resetText(tail string) string {
+	for _, clause := range strings.Split(tail, "·") {
+		if r, ok := strings.CutPrefix(strings.TrimSpace(clause), "resets "); ok {
+			return strings.TrimSpace(r)
+		}
+	}
+	return ""
+}
 
 // ParseQuota reads `claude -p --output-format json /usage` output: the
 // result event's text carries the limits, one "Current …" line each.
@@ -113,7 +128,7 @@ func ParseQuota(out []byte) (Quota, error) {
 		if err != nil {
 			continue
 		}
-		l := QuotaLimit{Label: m[1], Percent: pct, Resets: strings.TrimSpace(m[3])}
+		l := QuotaLimit{Label: m[1], Percent: pct, Resets: resetText(m[3])}
 		if l.Resets != "" {
 			l.ResetsAt, _ = usage.ParseResetTime(l.Resets)
 		}
