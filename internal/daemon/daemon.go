@@ -1,8 +1,9 @@
 // Package daemon is tend's node daemon: one process per database that
-// serves the local API (internal/api) on a Unix socket. It runs no work
-// yet. It answers hello and the daemon.* methods, sends events, serves
-// streams, notices other programs' writes to the database, and saves every
-// change asked of it before acting (requests.go).
+// serves the local API (internal/api) on a Unix socket. It answers hello
+// and the daemon.* methods, sends events, serves streams, notices other
+// programs' writes to the database, and saves every change asked of it
+// before acting (requests.go). The work it hosts (workflow runs,
+// internal/runhost) is handed to it in Options.
 package daemon
 
 import (
@@ -77,6 +78,10 @@ type Options struct {
 	Handlers map[string]Handler
 	// Actions carries out the methods that change something.
 	Actions map[string]Action
+	// Work runs the daemon's own work until ctx ends, which is when the
+	// daemon stops. It is started once the database is open and unfinished
+	// requests are settled, and the database stays open until it returns.
+	Work func(ctx context.Context, bus Bus)
 
 	PollInterval time.Duration // how often the database is checked; 500ms
 	Heartbeat    time.Duration // api.HeartbeatSeconds
@@ -93,6 +98,27 @@ const (
 	followInterval = 100 * time.Millisecond
 )
 
+// Bus is what Work is given to talk to the daemon.
+type Bus interface {
+	// Publish sends an event to every subscriber, as server.publish does.
+	Publish(name, id string, build func(seq uint64) any)
+	// Changed receives after the database has been written, by the daemon
+	// or anything else. Several writes may arrive as one.
+	Changed() <-chan struct{}
+}
+
+type bus struct{ s *server }
+
+func (b bus) Publish(name, id string, build func(seq uint64) any) { b.s.publish(name, id, build) }
+func (b bus) Changed() <-chan struct{}                            { return b.s.changed }
+
+func (s *server) signalChanged() {
+	select {
+	case s.changed <- struct{}{}:
+	default:
+	}
+}
+
 type server struct {
 	opts      Options
 	paths     wire.Paths
@@ -107,6 +133,7 @@ type server struct {
 	actions   map[string]Action
 	changes   map[string]bool // the methods that need a request_id
 	recovered chan struct{}   // closed once unfinished requests are settled
+	changed   chan struct{}   // the database has been written
 	claimMu   sync.Mutex
 	claims    map[string]chan struct{} // the requests being worked on
 
@@ -181,7 +208,7 @@ func Run(ctx context.Context, opts Options) error {
 		conns: map[*conn]struct{}{}, ctx: ctx,
 		requests: db.Requests, changes: changingMethods(),
 		actions:   map[string]Action{api.MethodDaemonStop: daemonControl, api.MethodDaemonRestart: daemonControl},
-		recovered: make(chan struct{}), claims: map[string]chan struct{}{},
+		recovered: make(chan struct{}), changed: make(chan struct{}, 1), claims: map[string]chan struct{}{},
 	}
 	for method, a := range opts.Actions {
 		s.actions[method], s.changes[method] = a, true
@@ -222,6 +249,15 @@ func Run(ctx context.Context, opts Options) error {
 	wg.Go(func() { s.watch(ctx, db.Changes, ours) })
 	wg.Go(s.recoverRequests)
 	wg.Go(s.prune)
+	if opts.Work != nil {
+		wg.Go(func() {
+			select {
+			case <-s.recovered:
+				opts.Work(ctx, bus{s})
+			case <-ctx.Done():
+			}
+		})
+	}
 
 	<-ctx.Done()
 	// The socket goes first, so that a client whose connection drops finds
@@ -347,6 +383,7 @@ func (s *server) watch(ctx context.Context, watcher ChangeWatcher, ours func() b
 			continue
 		}
 		if changed {
+			s.signalChanged()
 			s.publish(api.EventTasksChanged, "", func(seq uint64) any {
 				return api.TasksChangedEvent{Seq: seq}
 			})

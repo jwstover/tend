@@ -93,3 +93,12 @@ func approvalToDomain(r gen.Approval) (workflow.Approval, error) {
 		DeviceID: r.DeviceID, CreatedAt: created, AnsweredAt: answered,
 	}, nil
 }
+
+// ListRuns returns every run, newest first.
+func (s *Store) ListRuns(ctx context.Context) ([]workflow.Run, error) {
+	rows, err := s.q.ListRuns(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("listing runs: %w", err)
+	}
+	return runsToDomain(rows)
+}

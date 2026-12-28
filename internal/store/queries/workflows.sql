@@ -316,3 +316,6 @@ WHERE id = ?;
 UPDATE workflow_runs
 SET state = 'pending', tmux_session = ''
 WHERE id = ? AND state IN ('pending', 'paused', 'running', 'waiting_review');
+
+-- name: ListRuns :many
+SELECT * FROM workflow_runs ORDER BY started_at DESC, id DESC;

@@ -176,6 +176,7 @@ type Querier interface {
 	// renders as rows, so the number beside a project is what selecting it
 	// produces, not a larger figure that counts sub-tasks the list hides.
 	ListProjects(ctx context.Context) ([]ListProjectsRow, error)
+	ListRuns(ctx context.Context) ([]WorkflowRun, error)
 	ListRunsForTask(ctx context.Context, taskID int64) ([]WorkflowRun, error)
 	ListSchedules(ctx context.Context) ([]Schedule, error)
 	// Ordered oldest-first so a caller building a per-task map ends up with

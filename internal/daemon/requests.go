@@ -218,6 +218,7 @@ func (s *server) change(c *conn, method string, raw json.RawMessage) (result any
 	if err != nil {
 		return nil, false, err
 	}
+	s.signalChanged()
 	result, err = answer(rec)
 	return result, true, err
 }

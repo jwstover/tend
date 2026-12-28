@@ -619,6 +619,45 @@ func (q *Queries) ListEdgesFromStep(ctx context.Context, fromStepID int64) ([]Wo
 	return items, nil
 }
 
+const listRuns = `-- name: ListRuns :many
+SELECT id, workflow_id, task_id, cwd, state, current_step_run_id, tmux_session, started_at, ended_at, error, schedule_id FROM workflow_runs ORDER BY started_at DESC, id DESC
+`
+
+func (q *Queries) ListRuns(ctx context.Context) ([]WorkflowRun, error) {
+	rows, err := q.db.QueryContext(ctx, listRuns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkflowRun{}
+	for rows.Next() {
+		var i WorkflowRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkflowID,
+			&i.TaskID,
+			&i.Cwd,
+			&i.State,
+			&i.CurrentStepRunID,
+			&i.TmuxSession,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.Error,
+			&i.ScheduleID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunsForTask = `-- name: ListRunsForTask :many
 SELECT id, workflow_id, task_id, cwd, state, current_step_run_id, tmux_session, started_at, ended_at, error, schedule_id
 FROM workflow_runs

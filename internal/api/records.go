@@ -141,6 +141,9 @@ type Run struct {
 	CurrentStepRunID StepRunID  `json:"current_step_run_id,omitempty"`
 	CurrentStepName  string     `json:"current_step_name,omitempty"`
 	CurrentStep      *StepRun   `json:"current_step,omitempty"`
+	// Driving reports that the daemon is working on the run: while it is, a
+	// step's process may be running, even if the run already says paused.
+	Driving bool `json:"driving,omitempty"`
 	// Error is why the run failed, or why a retried run is paused.
 	Error      string     `json:"error,omitempty"`
 	ScheduleID ScheduleID `json:"schedule_id,omitempty"`

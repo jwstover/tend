@@ -224,30 +224,39 @@
         },
         {
           "name": "workflow_id",
-          "required": true,
           "schema": {
             "type": "string"
           }
         },
         {
           "name": "task_id",
-          "required": true,
           "schema": {
             "type": "string"
           }
         },
         {
           "name": "cwd",
-          "required": true,
           "schema": {
             "type": "string"
+          }
+        },
+        {
+          "name": "schedule_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "due_only",
+          "schema": {
+            "type": "boolean"
           }
         }
       ],
       "result": {
         "name": "result",
         "schema": {
-          "$ref": "#/components/schemas/RunResult"
+          "$ref": "#/components/schemas/RunStartResult"
         }
       }
     },
@@ -882,6 +891,9 @@
           "cwd": {
             "type": "string"
           },
+          "driving": {
+            "type": "boolean"
+          },
           "ended_at": {
             "type": "string",
             "format": "date-time"
@@ -992,6 +1004,17 @@
         "required": [
           "run"
         ]
+      },
+      "RunStartResult": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "skipped": {
+            "type": "string"
+          }
+        }
       },
       "Session": {
         "type": "object",
