@@ -414,3 +414,13 @@ func TestRunHeadlessRealClaude(t *testing.T) {
 		t.Errorf("no transcript for %s under %s; the -p session would not be resumable", id, cwd)
 	}
 }
+
+// claude reports a --resume of a session it never had as an error result,
+// which must not read as the step having run and failed.
+func TestParseStreamNoSuchSession(t *testing.T) {
+	line := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"startup_failure_reason":"resume_target_not_found"}`
+	got, err := ParseStream(strings.NewReader(line))
+	if err != nil || !got.Found || !got.NoSession {
+		t.Fatalf("ParseStream = %+v, %v; want NoSession", got, err)
+	}
+}

@@ -2,11 +2,15 @@ package runner
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
+	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -41,4 +45,48 @@ func TestRecoverFindsAProcessNeverRecorded(t *testing.T) {
 	if a, _ := readAttempt(recordPath(log)); a.Live {
 		t.Fatalf("record still live: %+v", a)
 	}
+}
+
+// Killed before claude got going, a step leaves no session to resume. The
+// attempt that finds that out does not fail the run: the step is started.
+func TestResumeOfASessionNeverStartedStartsTheStep(t *testing.T) {
+	f := newFixture(t)
+	f.step("implement", workflow.StepAgent)
+	run := f.run()
+	ex := &neverStarted{}
+	r := &Runner{Store: f.s, Exec: ex, Log: io.Discard}
+
+	// The first runner dies before claude is started.
+	ctx, die := context.WithCancel(f.ctx)
+	ex.die = die
+	_ = r.Run(ctx, run.ID, false)
+	ex.die = nil
+	if err := r.Run(f.ctx, run.ID, true); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if got := f.getRun(run.ID); got.State != workflow.RunDone {
+		t.Fatalf("run = %+v, want done", got)
+	}
+	if !slices.Equal(ex.resumes, []bool{true, false}) {
+		t.Errorf("attempts resumed = %v, want a resume then a fresh start", ex.resumes)
+	}
+}
+
+type neverStarted struct {
+	die     context.CancelFunc
+	resumes []bool
+}
+
+func (*neverStarted) Check() error { return nil }
+
+func (e *neverStarted) Run(ctx context.Context, req StepExec) (agent.HeadlessResult, error) {
+	if e.die != nil {
+		e.die()
+		return agent.HeadlessResult{}, context.Canceled
+	}
+	e.resumes = append(e.resumes, req.Resume)
+	if req.Resume {
+		return agent.HeadlessResult{Found: true, IsError: true, NoSession: true}, errors.New("exit status 1")
+	}
+	return agent.HeadlessResult{Found: true, Text: "done"}, nil
 }

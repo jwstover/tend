@@ -566,7 +566,7 @@ func (r *Runner) resumeStep(ctx context.Context, run workflow.Run, tk task.Task,
 		if !ok {
 			res, ok = loggedResult(sr.LogPath, earlier.LogOffset)
 		}
-		if ok {
+		if ok && !res.NoSession {
 			r.logf("run %d: step %q had already finished; recording its result", run.ID, step.Name)
 			return r.settle(ctx, run, tk, step, sr, res, nil, earlier.Nudged)
 		}
@@ -750,7 +750,7 @@ func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, ste
 		return fin, nil
 	}
 
-	if !res.Found {
+	if !res.Found || res.NoSession {
 		if runErr == nil {
 			runErr = agent.ErrNoResult
 		}

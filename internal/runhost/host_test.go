@@ -83,7 +83,7 @@ done
 prompt=$(printf '%s' "$1" | head -1)
 mkdir -p "$FAKE_CALLS.sessions"
 if [ "$mode" = resume ] && [ ! -e "$FAKE_CALLS.sessions/$sid" ]; then
-  echo "No conversation found with session ID: $sid" >&2
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"startup_failure_reason":"resume_target_not_found"}'
   exit 1
 fi
 : > "$FAKE_CALLS.sessions/$sid"
