@@ -1,0 +1,9 @@
+{"id":"h:0","kind":"user_message","at":"2026-01-02T03:04:05Z","from":{"caller":"device","device_id":"phone"},"text":"list <the> files & stop"}
+{"id":"h:1","kind":"thinking","at":"2026-01-02T03:04:05Z","text":"ls will do"}
+{"id":"h:2","kind":"tool_call","at":"2026-01-02T03:04:05Z","text":"ls","tool_call_id":"t1","tool_name":"Bash","input":{"command":"ls"},"data":{"status":"pending"}}
+{"id":"h:2:result","kind":"tool_result","at":"2026-01-02T03:04:05Z","tool_call_id":"t1","tool_name":"Bash","output":"a\nb"}
+{"id":"h:plan:p:1","kind":"plan","at":"2026-01-02T03:04:05Z","data":{"entries":[{"content":"ls","status":"completed"}]}}
+{"id":"h:3","kind":"agent_text","at":"2026-01-02T03:04:05Z","text":"Two files."}
+{"id":"h:4","kind":"usage","at":"2026-01-02T03:04:05Z","data":{"used":12,"size":100}}
+{"id":"h:5","kind":"other","at":"2026-01-02T03:04:05Z","data":{"method":"something/new"}}
+{"id":"h:2","kind":"tool_call","at":"2026-01-02T03:04:05Z","text":"ls -a","tool_call_id":"t1","tool_name":"Bash","input":{"command":"ls"},"data":{"status":"pending"}}

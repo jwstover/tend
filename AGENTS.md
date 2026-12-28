@@ -147,10 +147,12 @@ tend/
 │   │   ├── client.go              #   Holder.Attach / Conn.Next / Conn.Send — the daemon's end; reads the file once the holder is gone
 │   │   ├── manager.go             #   Manager: Start, Lookup, Find, Recover; Holder.Stop / Remove
 │   │   └── proc.go                #   the process table (/proc, else ps); subreaper_linux.go
+│   ├── transcript/                # I/O EDGE — saved conversations (tend task #333, §8 "Transcripts"): the files (`file.go`) and the fold of a stream into items (`conversation.go`); imports api only
+│   │   └── fromacp/                 #   holder records → api.TranscriptItem: pure, no clock, no I/O
 │   ├── acp/                      # the Agent Client Protocol messages tend sends and reads (`acp.go`): pure types, no I/O, stdlib only
 │   ├── acpagent/                 # I/O EDGE — what differs between agents (command, mode, sign-in) and installing the pinned adapters with npm (`agent.go`)
-│   ├── sessionhost/              # the daemon's sessions over ACP (tend task #332, §8): `api.go` (session.*, permissions), `driver.go` (one per holder), `conversation.go` (a holder's log folded), `work.go` (recovery, events), `host.go`
-│   ├── daemonclient/           # I/O EDGE — the one daemon client for TUI and CLI: autostart, restart of an older daemon, reconnect (`client.go`, `events.go`, `stream.go`, `version.go`)
+│   ├── sessionhost/              # the daemon's sessions over ACP (tend task #332, §8): `api.go` (session.*, permissions), `transcript.go` (saving), `stream.go` (session.transcript), `driver.go` (one per holder), `conversation.go` (a holder's log folded), `work.go` (recovery, events), `host.go`
+│   ├── daemonclient/           # I/O EDGE — the one daemon client for TUI and CLI: autostart, restart of an older daemon, reconnect (`client.go`, `events.go`, `stream.go`, `transcript.go`, `version.go`)
 │   ├── settings/              # DOMAIN — the registry of user-facing preferences stored in the settings table: zero I/O, stdlib only (`settings.go`: Entry/Kind/Section, Entries/Lookup, Validate)
 │   ├── store/                 # PERSISTENCE — the ONLY place SQL lives.
 │   │   ├── migrations/        #   *.sql, embedded via embed.FS, applied by goose on startup
@@ -257,7 +259,8 @@ cli ──┬──→ store ──→ task, workflow ──→ (nothing)
       ├──→ runner ──→ agent, workflow, telemetry, task   (its own Store interface; the one package that *runs* claude/tmux commands)
       ├──→ agent   (process control: claude/tmux, hook parsing, session-id/mcp-config generation)
       ├──→ runhost ──→ runner, daemon, unit (wired in main; its own Store interfaces)
-      ├──→ sessionhost ──→ acp, acpagent, holder, daemon, agent (recap prompt only; wired in main; its own Store interface)
+      ├──→ sessionhost ──→ acp, acpagent, holder, daemon, transcript, agent (recap prompt only; wired in main; its own Store interface)
+      ├──→ transcript ──→ api     (store imports it to delete a deleted task's files; transcript/fromacp also imports holder)
       ├──→ acpagent (the agents run over ACP; depends on nothing; also behind `tend agent`)
       ├──→ holder ──→ unit, wire   (`tend hold`; the daemon's side is wired in main. Never opens the database)
       ├──→ daemonclient ──→ wire ──→ api   (starts and talks to the daemon; `tend daemon` itself is served by daemon, wired in main)
@@ -423,6 +426,14 @@ CREATE TABLE session_permissions (  -- an agent's permission request; approval i
   id, session_id REFERENCES agent_sessions ON DELETE CASCADE, holder, rpc_id, title, detail,
   options TEXT, option_id, device_id, created_at, answered_at, UNIQUE (holder, rpc_id)
 );
+
+CREATE TABLE session_transcripts (  -- migration 00027: how far each holder's log is saved in its session's
+  holder TEXT PRIMARY KEY,          -- transcript (§8 "Transcripts"). Triggers on agent_sessions.holder add the
+  session_id REFERENCES agent_sessions ON DELETE CASCADE,   -- row, which outlives that column being cleared.
+  position INTEGER, done INTEGER,   -- log offset whose items are saved; done = saved to the log's end
+  generation INTEGER                -- counts reuses of a finished holder name; the trigger then resets position and done
+);
+-- agent_sessions.transcript_size: the bytes of the session's file that are committed.
 
 -- Agent workflows (migration 00009 + 00011/00012/00013): three DEFINITION tables and two RECORD tables.
 -- Definitions are rows behind sqlc, not files, and are read live at each step start (no snapshot) — so what
@@ -652,7 +663,7 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
 
 ### The daemon
 
-`tend daemon` (`internal/daemon`) serves the API of `internal/api` on a Unix socket, one process per database. It runs the workflows (above): `hello`, `daemon.status`/`stop`/`restart`, `events.subscribe`, `stream.credit`/`close`, `run.start`/`list`/`get`/`pause`/`resume`/`cancel`/`retry`/`finish_step`/`log` `approval.list`/`answer`, and `session.list`/`get`/`start`/`prompt`/`interrupt`/`stop`/`resume`/`set_options` (`sessionhost`, "Sessions over ACP"). `Options.Work` is where `runhost` runs, and `Bus` how it publishes `run.changed` and `approval.changed` and hears of database changes. Every change is saved by its `request_id` before it is acted on (below); paired devices are #341 (every connection is `local` today, and access is already checked in the one dispatch function).
+`tend daemon` (`internal/daemon`) serves the API of `internal/api` on a Unix socket, one process per database. It runs the workflows (above): `hello`, `daemon.status`/`stop`/`restart`, `events.subscribe`, `stream.credit`/`close`, `run.start`/`list`/`get`/`pause`/`resume`/`cancel`/`retry`/`finish_step`/`log` `approval.list`/`answer`, and `session.list`/`get`/`start`/`prompt`/`interrupt`/`stop`/`resume`/`set_options`/`transcript` (`sessionhost`, "Sessions over ACP"). `Options.Work` is where `runhost` runs, and `Bus` how it publishes `run.changed` and `approval.changed` and hears of database changes. Every change is saved by its `request_id` before it is acted on (below); paired devices are #341 (every connection is `local` today, and access is already checked in the one dispatch function).
 
 - **Where it is.** `wire.PathsFor` hashes the database's absolute, symlink-resolved path into `/run/user/<uid>/tend/<hash>.sock` (or `/tmp/tend-<uid>/` without that directory). `$XDG_RUNTIME_DIR` and `$TMPDIR` are deliberately ignored: a shell and launchd must compute the same socket. `/run/user/<uid>` itself comes and goes with login, so clients try both places (`wire.Dial`). The lock, `<db>.daemon.lock` holding the pid, is beside the database, so there is one daemon whichever directory it listens in. The daemon's working directory is the database's. The log is `<db>.daemon.log` beside the database (rotated once at 5MB by the client that starts a daemon).
 - **Only the user.** The directory is 0700 and must be owned by the user, the socket 0600, and both ends check the peer's uid (`SO_PEERCRED` / `LOCAL_PEERCRED`).
@@ -664,7 +675,7 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
   - **Registering one:** `daemon.Options.Actions[method]`, not `Handlers` (which are for reads; a changing method there is refused at start). A `daemon.Action` is either `Write` or `Do` + `Check`. `Write` is for a change to the database alone: it gets `request.Tx`, a `*store.Store` bound to the transaction that also saves the request and its result, which it asserts to an interface of the writes it needs; it must write only through it and return every error. `Do` changes something outside; `Check` answers `Happened` (with the result), `DidNotHappen` (only when it neither happened nor still can) or `CannotTell`. A `*wire.Error` from either is a refusal and is saved; any other error from `Write` saves nothing, and from `Do` asks `Check`.
   - **After a crash,** the next daemon settles each pending row, oldest first, before it carries out any new change: `Happened` saves the result, `DidNotHappen` calls `Do` then, and anything else (no such action included) saves `outcome_unknown`, ending in the action's `Hint`, and never tries again. A daemon told to stop mid-`Do` leaves the row pending rather than recording a failure. A client that leaves does not cancel its change.
   - `daemon.stop` and `daemon.restart` are saved too, so a repeat sent to the successor does not stop it. Finished rows are deleted after 30 days. A client keeps one `daemonclient.NewRequestID()` across resends.
-- **Streams.** A handler calls `Call.OpenStream(path, offset, done)`; the writer follows the file until `done` reports true. `run.log` follows a step's log this way.
+- **Streams.** A handler calls `Call.OpenStream(path, offset, done)`; the writer follows the file until `done` reports true. `run.log` follows a step's log this way. One whose bytes are not just a file gives a `daemon.Source` to `Call.OpenSource`, as `session.transcript` does.
 
 ### Holders
 
@@ -676,18 +687,29 @@ A holder (`internal/holder`, `tend hold <dir>`; tend tasks #322, #331) keeps one
 - **Was it created?** `Manager.Lookup` answers `Created`, `NotCreated` or `Unknown`, for a `daemon.Action`'s `Check`. `NotCreated` removes a directory that never got a log, under its lock, so a late holder cannot run.
 - **Finding them again.** The daemon calls `Manager.Recover` when it opens the database: it removes what never started and returns every holder with a log, then stops in the background what a killed holder left running (the daemon must not be slow to listen). Ended ones are returned too, to be read to the end.
 - **Ending.** When the agent exits, is stopped or cannot be recorded, the holder kills everything it started (it is a child subreaper on Linux, since agents run commands in sessions of their own). A full disk cuts the half-written record off, gives up the reserve to write the reason, and sends it to a connected daemon even if it cannot be written. Cost does not grow with the log: nothing reads it whole, and it is never trimmed (#322 decision 7).
-- **Deleting.** `Holder.Remove` stops the holder and deletes its directory and socket. Call it once the session has ended and its transcript is saved.
+- **Deleting.** `Holder.Remove` stops the holder and deletes its directory and socket. In the daemon only `sessionhost`'s `removeHolder` calls it, which saves the log to its end first.
 - **Versions.** `holder.ProtocolVersion` is sent by both ends of a connection and written in the files. Changes may only add (fields a reader ignores, record kinds it skips), and a holder serves every older daemon. `compat_test.go` and `testdata/v1` freeze protocol 1: never edit them.
 
 ### Sessions over ACP
 
-A session started through `session.start` (tend task #332) has no terminal: the daemon speaks the Agent Client Protocol to an adapter that runs in a holder. It sits beside the tmux sessions above, which the TUI still launches; both are `agent_sessions` rows, and `agent != ''` marks this kind. No client renders one yet (#334) — in the TUI, `r` refuses such a session (a `claude --resume` would be a second claude on its transcript) and the agents view's `dd` sends `session.stop` — its transcript is #333's, and workflow steps still use `claude -p` (#335).
+A session started through `session.start` (tend task #332) has no terminal: the daemon speaks the Agent Client Protocol to an adapter that runs in a holder. It sits beside the tmux sessions above, which the TUI still launches; both are `agent_sessions` rows, and `agent != ''` marks this kind. No client renders one yet (#334) — in the TUI, `r` refuses such a session (a `claude --resume` would be a second claude on its transcript) and the agents view's `dd` sends `session.stop` — its conversation is saved as below, and workflow steps still use `claude -p` (#335).
 
 - **Agents.** Claude (`claude-agent-acp`) and Codex (`codex-acp`), versions pinned in `internal/acpagent`, installed by `tend agent install` (the daemon cannot ask, so a missing adapter, Node < 22 or CLI is an `agent_unavailable` error saying what to do). Both run the user's own `claude` / `codex` (`CLAUDE_CODE_EXECUTABLE`, `CODEX_PATH`) and its login; tend stores no credential, and API keys pass through from the daemon's environment.
 - **Every session** gets the task brief appended to its system prompt and the tend MCP server, whose tools need no approval (`_meta.claudeCode.options.allowedTools` for Claude, `CODEX_CONFIG` for Codex). Model and mode are sent on every start and resume, and a session whose agent does not confirm them is stopped before any prompt. The default mode is the asking one: `default` for Claude, `read-only` for Codex. The row is written once the agent returns its session id.
 - **State is the log plus the database.** One driver per holder folds its log, saves what each record meant with the offset after it, and sends what is wanted: a queued prompt, an answered permission, a cancel. The line's key is its JSON-RPC id, so a daemon that takes over sends nothing twice. A session takes one prompt at a time (`busy` otherwise).
 - **Permissions** are `session_permissions` rows, listed and answered through `approval.*`; the first answer wins and a later one is told it (`already_answered`).
 - **Ending.** `session.stop` interrupts, asks the agent for a recap (logged on the task, and the session's label), ends the session and removes the holder. After 30 idle minutes with no approval waiting the same recap is taken and the holder removed, the session staying `idle`; the next prompt resumes it. A session never prompted has nothing to resume and is made anew. An agent that does not answer is given up on (`Config.AnswerTimeout`, `StopTimeout`, `RecapTimeout`).
+
+### Transcripts
+
+The conversation of a session over ACP is saved in one format for every agent (tend task #333), and is the only lasting record: the holder's log is deleted when the session ends or is closed for being idle.
+
+- **Items.** `api.TranscriptItem`, one JSON line each: `user_message` (with `from`), `agent_text`, `thinking`, `tool_call` (`input`, and the merged ACP fields in `data`), `tool_result` (`output`; `text` holds output an agent sent in pieces, as Codex does), `plan`, `usage`, `other`. A later line with the same `id` replaces the earlier one.
+- **Translating** (`transcript/fromacp`). A pure fold over the holder's records: ids are the holder's name (with a `.N` suffix when a finished name is used again) and the log offset that began the item, so a log translated twice gives the same items. The end record made up for a holder that died has no line and is not saved. Every message in the log, both directions, is in some item; what has no kind of its own, the handshake and tend's recap included, is `other` with the message in `data`. The one removal is the account's email and organisation from the agent's sign-in reports. The log has no times, so `at` is when the item was saved. `testdata` holds recorded Claude and Codex logs and their expected transcripts (`-update` rewrites those).
+- **Saving** (`sessionhost/transcript.go`). `<db>.transcripts/<start request key>.jsonl` (0700, files 0600). The driver appends what each record completed, fsyncs, then commits the log position and the file's size in one transaction. A daemon killed in between replays the log: what is at or before the position is skipped and the file is cut back to the committed size, so nothing is lost or doubled. `removeHolder` stops a holder, reads its log to the end and saves the rest before deleting it; a log that cannot be saved is kept. A new holder waits for the session's earlier ones to be saved.
+- **Following.** `session.transcript {session_id, offset}` sends committed bytes from any offset, then what is added. A message being written is sent as a whole line marked `unsaved`, with its full text so far under the id it will be saved with; it is never in the file and does not count towards the offset. The stream ends once the session has ended and all of it is sent. `transcript.Conversation` folds the bytes into items (saved ones in the order first saved, unsaved after them), and `daemonclient.FollowTranscript` follows with it across reconnects.
+- **Deleting.** `Store.DeleteTask` deletes the files of the task's and its sub-tasks' sessions, with or without a daemon, and the daemon sweeps files no session has.
+- **The format only adds**, as the API does: `TranscriptItem` is in `openrpc.json` and its released copies, and `transcript/testdata` keeps a sample of what was written (`format1.jsonl`, and one per release in `released/`) that must still open.
 
 ## 9. Jira integration
 

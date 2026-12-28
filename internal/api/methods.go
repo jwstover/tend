@@ -34,6 +34,7 @@ const (
 	MethodSessionStop       = "session.stop"
 	MethodSessionResume     = "session.resume"
 	MethodSessionSetOptions = "session.set_options"
+	MethodSessionTranscript = "session.transcript"
 )
 
 // Empty is the parameters or result of a method that has none.
@@ -266,6 +267,14 @@ type SessionResult struct {
 	Session Session `json:"session"`
 }
 
+// SessionTranscriptParams opens a session's transcript.
+type SessionTranscriptParams struct {
+	SessionID SessionID `json:"session_id"`
+	// Offset is the byte of the saved transcript to start from. Unsaved
+	// items are not part of it.
+	Offset int64 `json:"offset,omitempty"`
+}
+
 // Method describes one method: its name, who may call it and the types of
 // its parameters and result.
 type Method struct {
@@ -313,5 +322,6 @@ func Methods() []Method {
 		method[SessionActionParams, SessionResult](MethodSessionStop, AccessOpen, "End a session."),
 		method[SessionActionParams, SessionResult](MethodSessionResume, AccessOpen, "Start an ended session again."),
 		method[SessionSetOptionsParams, SessionResult](MethodSessionSetOptions, AccessOpen, "Change the model or mode."),
+		method[SessionTranscriptParams, StreamResult](MethodSessionTranscript, AccessOpen, "Stream a session's transcript."),
 	}
 }

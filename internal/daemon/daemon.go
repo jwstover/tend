@@ -59,7 +59,19 @@ type Call struct {
 // file is complete already. Until then it follows the file, which need not
 // exist yet. done is called often and must be cheap.
 func (c *Call) OpenStream(path string, offset int64, done func() bool) (api.StreamResult, error) {
-	return c.conn.openStream(path, offset, done)
+	if offset < 0 {
+		return api.StreamResult{}, wire.Errorf(api.ErrInvalid, "offset %d is negative", offset)
+	}
+	return c.conn.openSource(&fileSource{path: path, offset: offset, done: done})
+}
+
+// OpenSource opens a stream of what src gives. The stream closes src.
+func (c *Call) OpenSource(src Source) (api.StreamResult, error) {
+	res, err := c.conn.openSource(src)
+	if err != nil {
+		_ = src.Close()
+	}
+	return res, err
 }
 
 // Options configures a daemon.

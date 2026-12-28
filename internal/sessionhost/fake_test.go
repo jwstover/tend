@@ -36,6 +36,7 @@ const (
 	roleDaemon = "fake-daemon"
 	envIdle    = "TEND_TEST_IDLE"
 	envAnswer  = "TEND_TEST_ANSWER"
+	envGone    = "TEND_TEST_GONE"
 )
 
 func TestMain(m *testing.M) {
@@ -71,6 +72,10 @@ func (f fakeAgent) SignIn() string     { return f.name + " is not signed in: sig
 
 func (f fakeAgent) Command(context.Context) (acpagent.Command, error) {
 	self, err := os.Executable()
+	// A test makes the agent's program go missing by naming a file.
+	if gone := os.Getenv(envGone); gone != "" && flag(gone) {
+		self = gone + "/no-such-agent"
+	}
 	return acpagent.Command{Argv: []string{self, roleAgent}}, err
 }
 
@@ -271,6 +276,19 @@ func (f *fake) turn(id json.RawMessage, text string) {
 		case "cancelled":
 			stop = "cancelled"
 		}
+	case "mix": // N messages in two chunks, each followed by a tool call
+		n, _ := strconv.Atoi(rest)
+		for i := range n {
+			k := strconv.Itoa(i)
+			f.piece("m"+k, "a"+k+" ")
+			time.Sleep(10 * time.Millisecond)
+			f.piece("m"+k, "b"+k)
+			f.update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c", "title": "call " + k,
+				"status": "pending", "rawInput": map[string]any{"n": i}})
+			time.Sleep(10 * time.Millisecond)
+			f.update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed",
+				"rawOutput": "did " + k})
+		}
 	default:
 		f.chunk("you said " + text)
 	}
@@ -288,10 +306,19 @@ func (f *fake) options() []any {
 	return []any{option("model", "big", "small"), option("mode", "ask", "auto", "yolo")}
 }
 
-func (f *fake) chunk(text string) {
-	params, _ := json.Marshal(map[string]any{"update": map[string]any{
-		"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text},
-	}})
+func (f *fake) chunk(text string) { f.piece("", text) }
+
+// piece is part of the message called id.
+func (f *fake) piece(id, text string) {
+	u := map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": text}}
+	if id != "" {
+		u["messageId"] = id
+	}
+	f.update(u)
+}
+
+func (f *fake) update(u map[string]any) {
+	params, _ := json.Marshal(map[string]any{"update": u})
 	f.send(rpc{Method: "session/update", Params: params})
 }
 

@@ -55,12 +55,14 @@ func (h *Host) work(next func(context.Context, daemon.Bus)) func(context.Context
 func (h *Host) run(ctx context.Context, bus daemon.Bus, changed <-chan struct{}) {
 	defer h.Close()
 	h.recover(ctx)
+	h.sweepTranscripts(ctx)
 	for ctx.Err() == nil {
 		h.publish(ctx, bus)
 		select {
 		case <-ctx.Done():
 		case <-changed:
 			h.kickAll()
+			h.sweepTranscripts(ctx)
 			h.takeUp(ctx)
 		case <-h.wake:
 		}
@@ -89,6 +91,7 @@ func (h *Host) recover(ctx context.Context) {
 		}
 		h.wg.Go(func() { h.removeOrphan(ctx, hd) })
 	}
+	h.settleTranscripts(ctx)
 }
 
 // takeUp drives again any session whose driver gave up, over a database
@@ -122,7 +125,7 @@ func (h *Host) removeOrphan(ctx context.Context, hd *holder.Holder) {
 		}
 	}
 	h.log.Info("removing a holder no session has", "holder", hd.RequestID())
-	if err := hd.Remove(context.WithoutCancel(ctx)); err != nil {
+	if err := h.removeHolder(ctx, hd); err != nil {
 		h.log.Error("removing a holder", "holder", hd.RequestID(), "err", err)
 	}
 }

@@ -210,3 +210,26 @@ func DefaultCwd(sessions []Session, project Project) string {
 	}
 	return project.Cwd
 }
+
+// SessionTranscript is what is saved of a session's conversation.
+type SessionTranscript struct {
+	Name   string // of its file
+	Size   int64  // the bytes of it committed
+	Holder string // the agent running now; "" with none
+	Ended  bool
+	// Unfinished are the holders whose logs are not saved to their ends.
+	Unfinished []string
+}
+
+// HolderTranscript is how far one holder's log is saved in its session's
+// transcript.
+type HolderTranscript struct {
+	Holder    string
+	SessionID int64
+	Name      string // of the session's file
+	Size      int64  // the bytes of it committed
+	Position  int64  // the log offset whose items are saved
+	Done      bool   // saved to the log's end
+	// Generation counts the earlier holders of the same name.
+	Generation int64
+}

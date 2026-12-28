@@ -90,7 +90,7 @@ const createAgentSession = `-- name: CreateAgentSession :one
 INSERT INTO agent_sessions (task_id, external_id, cwd, label, tmux_session, agent, model, mode,
   started_by, holder, log_offset, start_request, status, status_updated_at)
 VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
-RETURNING id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request
+RETURNING id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size
 `
 
 type CreateAgentSessionParams struct {
@@ -150,6 +150,7 @@ func (q *Queries) CreateAgentSession(ctx context.Context, arg CreateAgentSession
 		&i.Unrecapped,
 		&i.Ending,
 		&i.StartRequest,
+		&i.TranscriptSize,
 	)
 	return i, err
 }
@@ -184,7 +185,7 @@ func (q *Queries) FailSessionPrompts(ctx context.Context, sessionID int64) error
 }
 
 const getAgentSession = `-- name: GetAgentSession :one
-SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request FROM agent_sessions WHERE id = ?
+SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size FROM agent_sessions WHERE id = ?
 `
 
 func (q *Queries) GetAgentSession(ctx context.Context, id int64) (AgentSession, error) {
@@ -215,12 +216,13 @@ func (q *Queries) GetAgentSession(ctx context.Context, id int64) (AgentSession, 
 		&i.Unrecapped,
 		&i.Ending,
 		&i.StartRequest,
+		&i.TranscriptSize,
 	)
 	return i, err
 }
 
 const getAgentSessionByStartRequest = `-- name: GetAgentSessionByStartRequest :one
-SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request FROM agent_sessions WHERE start_request = ?
+SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size FROM agent_sessions WHERE start_request = ?
 `
 
 func (q *Queries) GetAgentSessionByStartRequest(ctx context.Context, startRequest string) (AgentSession, error) {
@@ -251,6 +253,7 @@ func (q *Queries) GetAgentSessionByStartRequest(ctx context.Context, startReques
 		&i.Unrecapped,
 		&i.Ending,
 		&i.StartRequest,
+		&i.TranscriptSize,
 	)
 	return i, err
 }
@@ -429,7 +432,7 @@ func (q *Queries) InsertSessionPrompt(ctx context.Context, arg InsertSessionProm
 }
 
 const listAllSessions = `-- name: ListAllSessions :many
-SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request FROM agent_sessions ORDER BY last_active_at DESC, id DESC
+SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size FROM agent_sessions ORDER BY last_active_at DESC, id DESC
 `
 
 func (q *Queries) ListAllSessions(ctx context.Context) ([]AgentSession, error) {
@@ -466,6 +469,7 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]AgentSession, error) {
 			&i.Unrecapped,
 			&i.Ending,
 			&i.StartRequest,
+			&i.TranscriptSize,
 		); err != nil {
 			return nil, err
 		}
@@ -481,7 +485,7 @@ func (q *Queries) ListAllSessions(ctx context.Context) ([]AgentSession, error) {
 }
 
 const listHeldSessions = `-- name: ListHeldSessions :many
-SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request FROM agent_sessions WHERE holder != '' ORDER BY id
+SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size FROM agent_sessions WHERE holder != '' ORDER BY id
 `
 
 func (q *Queries) ListHeldSessions(ctx context.Context) ([]AgentSession, error) {
@@ -518,6 +522,7 @@ func (q *Queries) ListHeldSessions(ctx context.Context) ([]AgentSession, error) 
 			&i.Unrecapped,
 			&i.Ending,
 			&i.StartRequest,
+			&i.TranscriptSize,
 		); err != nil {
 			return nil, err
 		}

@@ -33,6 +33,7 @@ type AgentSession struct {
 	Unrecapped        int64
 	Ending            int64
 	StartRequest      string
+	TranscriptSize    int64
 }
 
 type ApiRequest struct {
@@ -116,6 +117,14 @@ type SessionPrompt struct {
 	State     string
 	Cancel    int64
 	CreatedAt string
+}
+
+type SessionTranscript struct {
+	Holder     string
+	SessionID  int64
+	Position   int64
+	Done       int64
+	Generation int64
 }
 
 type Setting struct {
