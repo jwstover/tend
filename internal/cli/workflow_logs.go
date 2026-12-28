@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -34,11 +35,9 @@ type logsOpts struct {
 // newWorkflowLogsCmd is the shell's window on a run's output: the current
 // step's stream-json log rendered the way the TUI's run view shows it (the
 // assistant's text and its tool calls), or raw, or the runner's own log;
-// with -f it tails the file until the step hands off or the run ends, so
-// `start` then `logs -f` reads like watching the step. It reads the same
-// two things the TUI does -- the log file and the rows in SQLite -- and
-// never talks to the runner.
-func newWorkflowLogsCmd(open openWorkflowStore) *cobra.Command {
+// with -f it follows the daemon's run.log until the step hands off or the
+// run ends, so `start` then `logs -f` reads like watching the step.
+func newWorkflowLogsCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	var opts logsOpts
 	cmd := &cobra.Command{
 		Use:   "logs <run-id> [--step N] [-f]",
@@ -64,7 +63,9 @@ func newWorkflowLogsCmd(open openWorkflowStore) *cobra.Command {
 			defer stop()
 			cmd.SetContext(ctx)
 			return withWorkflowStore(cmd, open, func(ctx context.Context, s WorkflowStore) error {
-				return showLogs(ctx, cmd.OutOrStdout(), s, runID, opts)
+				runs := openRuns(dbPath())
+				defer runs.Close()
+				return showLogs(ctx, cmd.OutOrStdout(), s, runs, runID, opts)
 			})
 		},
 	}
@@ -78,7 +79,7 @@ func newWorkflowLogsCmd(open openWorkflowStore) *cobra.Command {
 // showLogs resolves which file to print and how, then prints it once or
 // follows it. The run is read first so a bad id fails the same way every
 // other subcommand does.
-func showLogs(ctx context.Context, out io.Writer, s WorkflowStore, runID int64, opts logsOpts) error {
+func showLogs(ctx context.Context, out io.Writer, s WorkflowStore, runs RunControl, runID int64, opts logsOpts) error {
 	run, err := s.GetRun(ctx, runID)
 	if err != nil {
 		return err
@@ -111,24 +112,40 @@ func showLogs(ctx context.Context, out io.Writer, s WorkflowStore, runID int64, 
 	if opts.raw {
 		render = rawLine
 	}
-	t := &tailer{path: sr.LogPath}
 	if !opts.follow {
 		// A recorded path whose file is not there yet is a step that
 		// just started: nothing to show, nothing wrong.
+		t := &tailer{path: sr.LogPath}
 		return t.emit(out, render)
 	}
-	// The step handing off ends the follow; so does the run ending
-	// under it (a cancel kills the step without finishing its row).
-	return followLog(ctx, out, t, render, func(ctx context.Context) (bool, error) {
-		cur, err := s.GetStepRun(ctx, sr.ID)
-		if err != nil {
-			return false, err
+	// run.log ends once nothing more will be written: the step handed off,
+	// or the run ended under it.
+	log := runs.FollowLog(ctx, runID, sr.ID, 0)
+	defer log.Close()
+	return printLines(ctx, out, log, render)
+}
+
+// printLines writes the rendering of each line of r to out until r ends. A
+// last line without its newline is the writer's last word. A cancelled
+// context (Ctrl-C) ends it quietly.
+func printLines(ctx context.Context, out io.Writer, r io.Reader, render func([]byte) []string) error {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		if line = bytes.TrimSuffix(line, []byte("\n")); len(bytes.TrimSpace(line)) > 0 {
+			for _, s := range render(line) {
+				if _, err := fmt.Fprintln(out, s); err != nil {
+					return err
+				}
+			}
 		}
-		if cur.Finished() {
-			return true, nil
+		switch {
+		case errors.Is(err, io.EOF) || err != nil && ctx.Err() != nil:
+			return nil
+		case err != nil:
+			return fmt.Errorf("following log: %w", err)
 		}
-		return runEnded(ctx, s, runID)
-	})
+	}
 }
 
 // showRunnerLog prints runner.log for run, raw (it is plain text, not

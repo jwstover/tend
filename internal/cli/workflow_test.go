@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -379,24 +378,16 @@ func (f *fakeWorkflowStore) Close() error {
 
 var _ WorkflowStore = (*fakeWorkflowStore)(nil)
 
-// stubProcessControl points the claude/tmux seams at fakes for one test:
-// both binaries present, a runner that "launches" by recording the run id
-// and returning the session name tmux would, and a runner-alive answer the
-// test picks. Restored when the test ends.
-func stubProcessControl(t *testing.T, alive, known bool) *[]int64 {
+// stubProcessControl points the claude/tmux seams and the daemon at fakes
+// for one test: claude present, a daemon that writes to s, and a
+// runner-alive answer the test picks. Restored when the test ends.
+func stubProcessControl(t *testing.T, s any, alive, known bool) *fakeRuns {
 	t.Helper()
-	oldClaude, oldTmux, oldLaunch, oldAlive := checkClaude, tmuxPresent, launchRunner, runnerAlive
-	t.Cleanup(func() { checkClaude, tmuxPresent, launchRunner, runnerAlive = oldClaude, oldTmux, oldLaunch, oldAlive })
-	var launched []int64
+	oldClaude, oldAlive := checkClaude, runnerAlive
+	t.Cleanup(func() { checkClaude, runnerAlive = oldClaude, oldAlive })
 	checkClaude = func() error { return nil }
-	tmuxPresent = func() bool { return true }
-	launchRunner = func(ctx context.Context, s runner.LaunchStore, runID int64, _ string) (string, error) {
-		launched = append(launched, runID)
-		name := fmt.Sprintf("tend-wf-%d", runID)
-		return name, s.SetRunTmuxSession(ctx, runID, name)
-	}
 	runnerAlive = func(int64) (bool, bool) { return alive, known }
-	return &launched
+	return stubDaemon(t, s)
 }
 
 func runWorkflow(t *testing.T, s *fakeWorkflowStore, args ...string) (string, error) {
@@ -435,11 +426,11 @@ func TestWorkflowLsEmptySaysWhereToCreateOne(t *testing.T) {
 	}
 }
 
-// `start` writes a pending run and launches its runner, the CLI counterpart
+// `start` asks the daemon for a pending run, the CLI counterpart
 // of the TUI's `w` chord, and says how to follow it.
 func TestWorkflowStartCreatesRunAndLaunchesRunner(t *testing.T) {
 	s := newFakeWorkflowStore()
-	launched := stubProcessControl(t, true, true)
+	daemon := stubProcessControl(t, s, true, true)
 	wf := s.addWorkflow("ship", "plan", "implement")
 	tk := s.addTask("add the thing")
 
@@ -457,11 +448,8 @@ func TestWorkflowStartCreatesRunAndLaunchesRunner(t *testing.T) {
 	if run.State != workflow.RunPending {
 		t.Errorf("state = %s, want pending: the runner claims it", run.State)
 	}
-	if *launched == nil || (*launched)[0] != run.ID {
-		t.Errorf("launched = %v, want run %d", *launched, run.ID)
-	}
-	if run.TmuxSession != "tend-wf-1" {
-		t.Errorf("tmux session %q not recorded on the run", run.TmuxSession)
+	if len(daemon.calls) != 1 || daemon.calls[0].name != "start" {
+		t.Errorf("daemon calls = %+v, want one start", daemon.calls)
 	}
 	for _, want := range []string{"started run 1", "ship", "#1", "tend workflow status 1"} {
 		if !strings.Contains(out, want) {
@@ -474,7 +462,7 @@ func TestWorkflowStartCreatesRunAndLaunchesRunner(t *testing.T) {
 // an unknown one is an error with a hint and never a run.
 func TestWorkflowStartResolvesNamesNeverCreates(t *testing.T) {
 	s := newFakeWorkflowStore()
-	stubProcessControl(t, true, true)
+	stubProcessControl(t, s, true, true)
 	s.addWorkflow("Ship It", "plan")
 	s.addTask("t")
 
@@ -504,7 +492,7 @@ func TestWorkflowStartResolvesNamesNeverCreates(t *testing.T) {
 // session's directory first, then the project's default.
 func TestWorkflowStartDefaultsCwdFromSessionsThenProject(t *testing.T) {
 	s := newFakeWorkflowStore()
-	stubProcessControl(t, true, true)
+	stubProcessControl(t, s, true, true)
 	s.addWorkflow("ship", "plan")
 	s.addTask("t")
 	s.projects[0].Cwd = "/proj"
@@ -543,15 +531,11 @@ func TestWorkflowStartRefusesUnrunnable(t *testing.T) {
 			s.addWorkflow("empty", "plan")
 			checkClaude = func() error { return errors.New("claude: not found on $PATH") }
 		}, "claude"},
-		{"no tmux", func(s *fakeWorkflowStore) {
-			s.addWorkflow("empty", "plan")
-			tmuxPresent = func() bool { return false }
-		}, "tmux"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newFakeWorkflowStore()
-			stubProcessControl(t, true, true)
+			stubProcessControl(t, s, true, true)
 			s.addTask("t")
 			tc.setup(s)
 			_, err := runWorkflow(t, s, "start", "empty", "--task", "1", "--cwd", "/r")
@@ -568,23 +552,20 @@ func TestWorkflowStartRefusesUnrunnable(t *testing.T) {
 	}
 }
 
-// A runner that cannot be started fails the run on the spot, so no pending
-// run is left looking live.
-func TestWorkflowStartFailsRunWhenRunnerWontLaunch(t *testing.T) {
+// A daemon that cannot be reached starts nothing and says why.
+func TestWorkflowStartWithoutADaemon(t *testing.T) {
 	s := newFakeWorkflowStore()
-	stubProcessControl(t, true, true)
-	launchRunner = func(context.Context, runner.LaunchStore, int64, string) (string, error) {
-		return "", errors.New("tmux exploded")
-	}
+	daemon := stubProcessControl(t, s, true, true)
+	daemon.err = errors.New("no daemon")
 	s.addWorkflow("ship", "plan")
 	s.addTask("t")
 
 	_, err := runWorkflow(t, s, "start", "ship", "--task", "1", "--cwd", "/r")
-	if err == nil || !strings.Contains(err.Error(), "tmux exploded") {
-		t.Fatalf("start should surface the launch error, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "no daemon") {
+		t.Fatalf("start should surface the daemon's error, got %v", err)
 	}
-	if len(s.runs) != 1 || s.runs[0].State != workflow.RunFailed || s.runs[0].Error != "tmux exploded" {
-		t.Errorf("run should be failed with the reason: %+v", s.runs)
+	if len(s.runs) != 0 {
+		t.Errorf("a refused start wrote a run: %+v", s.runs)
 	}
 }
 
@@ -592,11 +573,12 @@ func TestWorkflowStartFailsRunWhenRunnerWontLaunch(t *testing.T) {
 // runner is gone; `status <run-id>` shows one run's steps.
 func TestWorkflowStatusListsLiveRuns(t *testing.T) {
 	s := newFakeWorkflowStore()
-	stubProcessControl(t, false, true) // tmux says: no runner session
+	stubProcessControl(t, s, false, true) // tmux says: no runner session
 	wf := s.addWorkflow("ship", "plan", "review")
 	tk := s.addTask("t")
 	s.addRun(wf.ID, tk.ID, workflow.RunRunning, 1, 2)
 	s.addRun(wf.ID, tk.ID, workflow.RunDone, 1)
+	s.runs[0].TmuxSession = "tend-wf-1"
 
 	out, err := runWorkflow(t, s, "status")
 	if err != nil {
@@ -630,7 +612,7 @@ func TestWorkflowStatusEmpty(t *testing.T) {
 
 func TestWorkflowStatusShowsOneRun(t *testing.T) {
 	s := newFakeWorkflowStore()
-	stubProcessControl(t, true, true)
+	stubProcessControl(t, s, true, true)
 	wf := s.addWorkflow("ship", "plan", "review")
 	s.setKind(2, workflow.StepGate)
 	tk := s.addTask("add the thing")
@@ -672,6 +654,7 @@ func TestWorkflowStatusShowsOneRun(t *testing.T) {
 // input. A reject must carry non-blank feedback.
 func TestWorkflowApproveAndReject(t *testing.T) {
 	s := newFakeWorkflowStore()
+	stubDaemon(t, s)
 	wf := s.addWorkflow("ship", "implement", "review")
 	s.setKind(2, workflow.StepGate)
 	s.edges = append(s.edges,
@@ -768,6 +751,7 @@ func TestWorkflowApproveRefusesUnroutedOutcome(t *testing.T) {
 // the routed ones, and --feedback is the deliverable exactly as on approve.
 func TestWorkflowDecide(t *testing.T) {
 	s := newFakeWorkflowStore()
+	stubDaemon(t, s)
 	wf := s.addWorkflow("breakdown", "draft", "needs human", "finish")
 	s.setKind(2, workflow.StepGate)
 	s.edges = append(s.edges,
@@ -840,7 +824,7 @@ func TestWorkflowDecide(t *testing.T) {
 // (or nothing), one decide per routed outcome for any other.
 func TestWorkflowStatusHintMatchesGateOutcomes(t *testing.T) {
 	s := newFakeWorkflowStore()
-	stubProcessControl(t, true, true)
+	stubProcessControl(t, s, true, true)
 	wf := s.addWorkflow("breakdown", "draft", "needs human", "finish") // steps 1-3
 	s.setKind(2, workflow.StepGate)
 	s.edges = append(s.edges,
@@ -940,6 +924,7 @@ func TestWorkflowApproveRefusesWhenNotAtAGate(t *testing.T) {
 // pause writes paused on a live run and is refused, saying why, otherwise.
 func TestWorkflowPause(t *testing.T) {
 	s := newFakeWorkflowStore()
+	stubDaemon(t, s)
 	wf := s.addWorkflow("ship", "plan")
 	tk := s.addTask("t")
 	s.addRun(wf.ID, tk.ID, workflow.RunRunning, 1)
@@ -974,6 +959,7 @@ func TestWorkflowPause(t *testing.T) {
 // cancel ends any live run; terminal is final.
 func TestWorkflowCancel(t *testing.T) {
 	s := newFakeWorkflowStore()
+	stubDaemon(t, s)
 	wf := s.addWorkflow("ship", "plan")
 	tk := s.addTask("t")
 	s.addRun(wf.ID, tk.ID, workflow.RunRunning, 1)
@@ -995,45 +981,6 @@ func TestWorkflowCancel(t *testing.T) {
 	}
 }
 
-// stubRetryRunner points the retry seam at a fake that records the call
-// and mimics runner.Retry's state guard and store writes.
-func stubRetryRunner(t *testing.T) *[]struct {
-	runID int64
-	fresh bool
-} {
-	t.Helper()
-	old := retryRunner
-	t.Cleanup(func() { retryRunner = old })
-	var calls []struct {
-		runID int64
-		fresh bool
-	}
-	retryRunner = func(ctx context.Context, s runner.RetryStore, runID int64, _ string, fresh bool) (string, error) {
-		run, err := s.GetRun(ctx, runID)
-		if err != nil {
-			return "", err
-		}
-		if run.State != workflow.RunFailed {
-			return "", fmt.Errorf("run %d is %s: %w", runID, run.State, workflow.ErrRunNotFailed)
-		}
-		calls = append(calls, struct {
-			runID int64
-			fresh bool
-		}{runID, fresh})
-		if fresh && run.CurrentStepRunID != nil {
-			if err := runner.RestartStep(ctx, s, *run.CurrentStepRunID); err != nil {
-				return "", err
-			}
-		}
-		if err := s.RetryRun(ctx, runID); err != nil {
-			return "", err
-		}
-		name := fmt.Sprintf("tend-wf-%d", runID)
-		return name, s.SetRunTmuxSession(ctx, runID, name)
-	}
-	return &calls
-}
-
 // retry re-enters a failed run, continuing the step by default and
 // starting it over with --fresh; anything but a failed run is refused
 // with a pointer at resume.
@@ -1041,7 +988,7 @@ func TestWorkflowRetry(t *testing.T) {
 	s := newFakeWorkflowStore()
 	wf := s.addWorkflow("ship", "plan")
 	tk := s.addTask("t")
-	calls := stubRetryRunner(t)
+	daemon := stubProcessControl(t, s, true, true)
 	s.addRun(wf.ID, tk.ID, workflow.RunFailed, 1)
 	s.addRun(wf.ID, tk.ID, workflow.RunFailed, 1)
 	s.addRun(wf.ID, tk.ID, workflow.RunPaused, 1)
@@ -1053,11 +1000,11 @@ func TestWorkflowRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry 1: %v", err)
 	}
-	if !strings.Contains(out, "retrying run 1") || !strings.Contains(out, "continuing the failed step's session") || !strings.Contains(out, "tend-wf-1") {
-		t.Errorf("retry output = %q, want the run, the mode and the tmux session", out)
+	if !strings.Contains(out, "retrying run 1") || !strings.Contains(out, "continuing the failed step's session") || !strings.Contains(out, "tend workflow logs 1 -f") {
+		t.Errorf("retry output = %q, want the run, the mode and how to follow it", out)
 	}
-	if s.runs[0].State != workflow.RunPaused || s.runs[0].TmuxSession != "tend-wf-1" || s.stepRuns[0].SessionExternalID != "sess-1" {
-		t.Errorf("run 1 after retry = %+v / step run %+v, want paused under a new runner with the step's session kept", s.runs[0], s.stepRuns[0])
+	if s.runs[0].State != workflow.RunPaused || s.stepRuns[0].SessionExternalID != "sess-1" {
+		t.Errorf("run 1 after retry = %+v / step run %+v, want it re-entered with the step's session kept", s.runs[0], s.stepRuns[0])
 	}
 
 	out, err = runWorkflow(t, s, "retry", "2", "--fresh")
@@ -1070,8 +1017,8 @@ func TestWorkflowRetry(t *testing.T) {
 	if s.stepRuns[1].SessionExternalID != "" {
 		t.Errorf("run 2's step run after a fresh retry = %+v, want its session cleared for the runner to start over", s.stepRuns[1])
 	}
-	if len(*calls) != 2 || (*calls)[0].fresh || !(*calls)[1].fresh {
-		t.Errorf("retry calls = %+v, want run 1 continued then run 2 fresh", *calls)
+	if len(daemon.calls) != 2 || daemon.calls[0].flag || !daemon.calls[1].flag {
+		t.Errorf("retry calls = %+v, want run 1 continued then run 2 fresh", daemon.calls)
 	}
 
 	if _, err := runWorkflow(t, s, "retry", "3"); err == nil || !errors.Is(err, workflow.ErrRunNotFailed) || !strings.Contains(err.Error(), "tend workflow resume") {
@@ -1090,7 +1037,7 @@ func TestWorkflowStatusHintsRetryForFailedRun(t *testing.T) {
 	s := newFakeWorkflowStore()
 	wf := s.addWorkflow("ship", "plan")
 	tk := s.addTask("t")
-	stubProcessControl(t, false, false)
+	stubProcessControl(t, s, false, false)
 	s.addRun(wf.ID, tk.ID, workflow.RunFailed, 1)
 	s.runs[0].Error = "step \"plan\": error_max_turns"
 

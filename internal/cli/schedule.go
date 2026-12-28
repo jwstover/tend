@@ -11,8 +11,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/jwstover/tend/internal/agent"
+	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/runner"
+	"github.com/jwstover/tend/internal/wire"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -271,23 +272,20 @@ func newScheduleRunNowCmd(open openScheduleStore, dbPath func() string) *cobra.C
 				if err := checkRunnable(ctx, s, wf); err != nil {
 					return err
 				}
-				run, err := s.StartScheduleNow(ctx, sc.ID)
-				if err != nil {
-					if errors.Is(err, workflow.ErrScheduleBusy) {
-						return fmt.Errorf("schedule %q: %w", sc.Name, err)
-					}
+				var runID int64
+				err = withRuns(dbPath(), func(runs RunControl) error {
+					runID, _, err = runs.StartSchedule(ctx, sc.ID, false)
 					return err
+				})
+				var refused *wire.Error
+				if errors.As(err, &refused) && refused.Kind() == api.ErrBusy {
+					return fmt.Errorf("schedule %q: %w", sc.Name, workflow.ErrScheduleBusy)
 				}
-				name, err := launchRunner(ctx, s, run.ID, dbPath())
 				if err != nil {
-					if ferr := s.FailRun(ctx, run.ID, err.Error()); ferr != nil {
-						return fmt.Errorf("%w (and failing run %d: %v)", err, run.ID, ferr)
-					}
-					return fmt.Errorf("run %d failed to start: %w", run.ID, err)
+					return fmt.Errorf("schedule %q: %w", sc.Name, err)
 				}
-				fmt.Fprintf(cmd.OutOrStdout(),
-					"started run %d: %s on #%d in %s\n  tend workflow status %d to follow it; tmux -L %s attach -t %s for the runner's pane\n",
-					run.ID, wf.Name, sc.TaskID, run.Cwd, run.ID, agent.SocketName, name)
+				fmt.Fprintf(cmd.OutOrStdout(), "started run %d: %s on #%d in %s\n  %s\n",
+					runID, wf.Name, sc.TaskID, sc.Cwd, followHint(runID))
 				return nil
 			})
 		},
@@ -301,10 +299,12 @@ func newScheduleTickCmd(open openScheduleStore, dbPath func() string) *cobra.Com
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return withScheduleStore(cmd, open, func(ctx context.Context, s ScheduleStore) error {
-				launch := func(ctx context.Context, id int64) (string, error) {
-					return launchRunner(ctx, s, id, dbPath())
-				}
-				res, err := runner.Tick(ctx, s, time.Now(), launch, runner.QuotaGuard)
+				runs := openRuns(dbPath())
+				defer runs.Close()
+				// Every minute, so a run whose daemon was killed is picked
+				// up again without anyone asking.
+				wakeDaemon(ctx, s, dbPath(), cmd.ErrOrStderr())
+				res, err := runner.TickVia(ctx, s, runs, time.Now(), runner.QuotaGuard)
 				if err != nil {
 					return err
 				}

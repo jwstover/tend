@@ -46,24 +46,14 @@ type WorkflowStoreFactory func(ctx context.Context, dbPath string) (WorkflowStor
 // openWorkflowStore opens a WorkflowStore for the current command's --db.
 type openWorkflowStore func(ctx context.Context) (WorkflowStore, error)
 
-// The process-control edges of `tend workflow start` and `status` behind
-// seams, for the same reason the TUI keeps checkInstalled and runnerAlive
-// as package-level vars: the tests drive these commands and must not
-// depend on whether the host has claude and tmux, or reach for the real
-// tmux server.
+// The process edges of `tend workflow` behind seams, so the tests need not
+// depend on whether the host has claude, or reach for the real tmux server.
 var (
-	checkClaude  = agent.CheckInstalled
-	tmuxPresent  = agent.TmuxInstalled
-	launchRunner = func(ctx context.Context, s runner.LaunchStore, runID int64, dbPath string) (string, error) {
-		return runner.Launch(ctx, s, runID, dbPath, false)
-	}
-	retryRunner = func(ctx context.Context, s runner.RetryStore, runID int64, dbPath string, fresh bool) (string, error) {
-		return runner.Retry(ctx, s, runID, dbPath, fresh)
-	}
-	// runnerAlive asks tmux whether a run's runner session exists. known
-	// is false when there is no way to ask (no tmux, no config), so the
-	// caller says nothing rather than reporting a runner gone that may
-	// well be there.
+	checkClaude = agent.CheckInstalled
+	// runnerAlive asks tmux whether the session of a runner started before
+	// the daemon still exists. known is false when there is no way to ask
+	// (no tmux, no config), so the caller says nothing rather than
+	// reporting a runner gone that may well be there.
 	runnerAlive = func(runID int64) (alive, known bool) {
 		if !agent.TmuxInstalled() {
 			return false, false
@@ -77,21 +67,19 @@ var (
 )
 
 // newWorkflowCmd wires `tend workflow`: the scriptable surface over agent
-// workflows (tend task #185), mirroring `tend projects`, plus the runner
-// behind them. With no subcommand it lists the workflows. `run` is hidden
-// -- it is the process `start` (and the TUI's `w` chord) hosts in tmux,
-// not a user command. Every other subcommand reads or writes exactly what
-// the TUI would: a run is created and its runner launched the same way, a
-// gate decision is the same FinishStepRun the finish_step tool makes, and
-// pause and cancel are the same SetRunState the runner polls for.
+// workflows (tend task #185), mirroring `tend projects`. With no
+// subcommand it lists the workflows. Every change to a run goes to the
+// daemon (run.* and approval.answer), as the TUI's does; reads come from
+// the database. `run` is hidden: it is the tmux runner of the releases
+// before the daemon, kept for runs they left behind.
 func newWorkflowCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	root := &cobra.Command{
 		Use:     "workflow",
 		Aliases: []string{"wf", "workflows"},
 		Short:   "List, start, watch and steer agent workflow runs",
 		Long: "Agent workflows are multi-step agent procedures a task can run headlessly. " +
-			"A run is driven by its own runner process inside a tmux session on tend's " +
-			"server (`tmux -L tend`), one process per run. With no subcommand, lists the " +
+			"Runs are driven by tend's daemon, which is started when needed. " +
+			"With no subcommand, lists the " +
 			"workflows with their step counts. Workflows themselves are authored in the TUI (W).",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error { return listWorkflows(cmd, open) },
@@ -104,15 +92,15 @@ func newWorkflowCmd(open openWorkflowStore, dbPath func() string) *cobra.Command
 			RunE:  func(cmd *cobra.Command, _ []string) error { return listWorkflows(cmd, open) },
 		},
 		newWorkflowStartCmd(open, dbPath),
-		newWorkflowStatusCmd(open),
-		newWorkflowGateCmd(open, workflow.OutcomeApprove),
-		newWorkflowGateCmd(open, workflow.OutcomeReject),
-		newWorkflowDecideCmd(open),
-		newWorkflowPauseCmd(open),
+		newWorkflowStatusCmd(open, dbPath),
+		newWorkflowGateCmd(open, dbPath, workflow.OutcomeApprove),
+		newWorkflowGateCmd(open, dbPath, workflow.OutcomeReject),
+		newWorkflowDecideCmd(open, dbPath),
+		newWorkflowPauseCmd(open, dbPath),
 		newWorkflowResumeCmd(open, dbPath),
 		newWorkflowRetryCmd(open, dbPath),
-		newWorkflowCancelCmd(open),
-		newWorkflowLogsCmd(open),
+		newWorkflowCancelCmd(open, dbPath),
+		newWorkflowLogsCmd(open, dbPath),
 		newWorkflowRunCmd(open),
 	)
 	return root
@@ -154,21 +142,18 @@ func listWorkflows(cmd *cobra.Command, open openWorkflowStore) error {
 // --- start ----------------------------------------------------------------
 
 // newWorkflowStartCmd is the CLI counterpart of the TUI's `w` chord: the
-// same checks (the workflow has steps, every prompt renders, claude and
-// tmux are on $PATH), the same cwd default (the task's most recent
-// session's directory, else its project's default, else the shell's), a
-// pending run, and its runner launched in tmux. A runner that cannot be
-// started fails the run on the spot so no pending run is left looking
-// live, and the error is what the shell sees.
+// same checks (the workflow has steps, every prompt renders, claude is on
+// $PATH), the same cwd default (the task's most recent session's
+// directory, else its project's default, else the shell's), and run.start.
 func newWorkflowStartCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	var taskID int64
 	var cwd string
 	cmd := &cobra.Command{
 		Use:   "start <workflow> --task <id> [--cwd <dir>]",
-		Short: "Run a workflow on a task: create the run and launch its runner in tmux",
-		Long: "Create a run of the named workflow on a task and start its runner in a " +
-			"detached tmux session, then return at once. The runner drives every step " +
-			"headlessly from there; `status` and `logs` follow it. The working directory " +
+		Short: "Run a workflow on a task",
+		Long: "Create a run of the named workflow on a task and return at once. The " +
+			"daemon drives every step headlessly from there; `status` and `logs` " +
+			"follow it. The working directory " +
 			"defaults to the task's most recent session's, then its project's default, " +
 			"then the current directory. A workflow name resolves but is never created.",
 		Args: cobra.MinimumNArgs(1),
@@ -189,20 +174,15 @@ func newWorkflowStartCmd(open openWorkflowStore, dbPath func() string) *cobra.Co
 				if err != nil {
 					return err
 				}
-				run, err := s.CreateRun(ctx, wf.ID, t.ID, dir)
-				if err != nil {
+				var runID int64
+				if err := withRuns(dbPath(), func(runs RunControl) error {
+					runID, err = runs.Start(ctx, wf.ID, t.ID, dir)
 					return err
+				}); err != nil {
+					return fmt.Errorf("starting %s: %w", wf.Name, err)
 				}
-				name, err := launchRunner(ctx, s, run.ID, dbPath())
-				if err != nil {
-					if ferr := s.FailRun(ctx, run.ID, err.Error()); ferr != nil {
-						return fmt.Errorf("%w (and failing run %d: %v)", err, run.ID, ferr)
-					}
-					return fmt.Errorf("run %d failed to start: %w", run.ID, err)
-				}
-				fmt.Fprintf(cmd.OutOrStdout(),
-					"started run %d: %s on #%d in %s\n  tend workflow status %d to follow it; tmux -L %s attach -t %s for the runner's pane\n",
-					run.ID, wf.Name, t.ID, dir, run.ID, agent.SocketName, name)
+				fmt.Fprintf(cmd.OutOrStdout(), "started run %d: %s on #%d in %s\n  %s\n",
+					runID, wf.Name, t.ID, dir, followHint(runID))
 				return nil
 			})
 		},
@@ -239,8 +219,7 @@ func resolveWorkflow(ctx context.Context, s WorkflowStore, name string) (workflo
 // checkRunnable is the TUI's pre-flight before a run is written: at least
 // one step, every prompt renders (the runner would fail the run on the
 // same error, but here a typo reads as an authoring problem rather than a
-// failed run), and claude and tmux both present, since the runner lives in
-// tmux and runs claude. Anything missing is named.
+// failed run), and claude present.
 func checkRunnable(ctx context.Context, s WorkflowStore, wf workflow.Workflow) error {
 	steps, err := s.ListSteps(ctx, wf.ID)
 	if err != nil {
@@ -257,13 +236,7 @@ func checkRunnable(ctx context.Context, s WorkflowStore, wf workflow.Workflow) e
 			return fmt.Errorf("%s / %s: %w", wf.Name, st.Name, err)
 		}
 	}
-	if err := checkClaude(); err != nil {
-		return err
-	}
-	if !tmuxPresent() {
-		return runner.ErrNoTmux
-	}
-	return nil
+	return checkClaude()
 }
 
 // runCwd resolves where the run's sessions start: the --cwd flag, made
@@ -294,19 +267,20 @@ func runCwd(ctx context.Context, s WorkflowStore, t task.Task, flag string) (str
 // --- status ---------------------------------------------------------------
 
 // newWorkflowStatusCmd prints the live runs -- id, workflow, task, state,
-// current step, elapsed, and "runner gone" for a run whose state says a
-// runner owns it while no tmux session hosts one -- or, given a run id,
+// current step, elapsed, and "runner gone" for a run left by a tmux runner
+// that is no longer there -- or, given a run id,
 // one run in full: its header, every step run in order with its outcome
 // or live state, the error for a failed run, and the input a waiting gate
 // is reviewing, so a gate can be decided from the shell with what the
 // reviewer needs in front of them.
-func newWorkflowStatusCmd(open openWorkflowStore) *cobra.Command {
+func newWorkflowStatusCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status [<run-id>]",
 		Short: "Show live runs, or one run in full",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withWorkflowStore(cmd, open, func(ctx context.Context, s WorkflowStore) error {
+				wakeDaemon(ctx, s, dbPath(), cmd.ErrOrStderr())
 				if len(args) == 0 {
 					return listActiveRuns(ctx, cmd.OutOrStdout(), s)
 				}
@@ -457,7 +431,7 @@ func stepRunLiveState(run workflow.Run, current bool) string {
 }
 
 // gateHint is the command line `status <run-id>` prints under a waiting
-// gate. It only names commands decideGate would accept for that gate:
+// gate. It only names commands checkGate would accept for that gate:
 // approve/reject when those are all the gate routes (or it has no edges,
 // when either ends the run), otherwise one `decide` per routed outcome,
 // the shell's counterpart of the run view's `o` picker. An outcome with
@@ -495,11 +469,30 @@ func retryHint(runID int64) string {
 	return "tend workflow retry " + id + " (continue the step's session) | retry " + id + " --fresh (start the step over)"
 }
 
-// runnerNote is the " (runner gone)" suffix for a run whose state says a
-// runner owns it while no tmux session hosts one; "" otherwise, including
-// when there is no way to ask tmux.
+// wakeDaemon makes sure a daemon is running when there is a run for it to
+// drive, as one that was killed leaves. It never fails the command.
+func wakeDaemon(ctx context.Context, s WorkflowStore, dbPath string, errOut io.Writer) {
+	active, err := s.ListActiveRuns(ctx)
+	if err != nil || !slices.ContainsFunc(active, func(r workflow.Run) bool {
+		return r.TmuxSession == "" && r.State != workflow.RunPaused
+	}) {
+		return
+	}
+	if err := withRuns(dbPath, func(runs RunControl) error { return runs.Ping(ctx) }); err != nil {
+		fmt.Fprintf(errOut, "warning: runs are not being driven: %v\n", err)
+	}
+}
+
+// followHint is how `start` and `run-now` say a run is watched.
+func followHint(runID int64) string {
+	return fmt.Sprintf("tend workflow status %d to follow it; tend workflow logs %d -f to watch the step", runID, runID)
+}
+
+// runnerNote is the " (runner gone)" suffix for a run started before the
+// daemon whose tmux session is gone while its state says it is being
+// driven; "" otherwise, including when there is no way to ask tmux.
 func runnerNote(run workflow.Run) string {
-	if run.State != workflow.RunRunning && run.State != workflow.RunWaitingReview {
+	if run.TmuxSession == "" || run.State != workflow.RunRunning && run.State != workflow.RunWaitingReview {
 		return ""
 	}
 	if alive, known := runnerAlive(run.ID); known && !alive {
@@ -511,9 +504,8 @@ func runnerNote(run workflow.Run) string {
 // --- approve / reject -----------------------------------------------------
 
 // newWorkflowGateCmd builds `approve` and `reject`: the shell's way to
-// decide the gate a run is waiting at. The write is the same one-shot
-// FinishStepRun the TUI's `a`/`A`/`x` and the finish_step tool make; the
-// runner polls the row and routes on the outcome. --feedback is the
+// decide the gate a run is waiting at, approval.answer as the TUI's
+// `a`/`A`/`x` send; the run routes on the outcome. --feedback is the
 // gate's deliverable, and runner.nextStep hands it to the next step as
 // its {{.Feedback}} either way: on a loop-back edge (the reject case) the
 // target keeps its input and reworks against the text; on a forward edge
@@ -523,7 +515,7 @@ func runnerNote(run workflow.Run) string {
 // the gate passes its input through alone, exactly as the TUI's `a`
 // does. A gate whose edges route other outcomes is refused naming them,
 // so a decision never silently ends the run for want of an edge.
-func newWorkflowGateCmd(open openWorkflowStore, outcome string) *cobra.Command {
+func newWorkflowGateCmd(open openWorkflowStore, dbPath func() string, outcome string) *cobra.Command {
 	var feedback string
 	short := "Approve the gate a run is waiting at"
 	usage := optionalFeedbackUsage
@@ -543,7 +535,7 @@ func newWorkflowGateCmd(open openWorkflowStore, outcome string) *cobra.Command {
 			if outcome == workflow.OutcomeReject && strings.TrimSpace(feedback) == "" {
 				return errors.New("reject needs --feedback with something in it: it is all the step it loops back to hears")
 			}
-			return settleGate(cmd, open, runID, outcome, feedback)
+			return settleGate(cmd, open, dbPath(), runID, outcome, feedback)
 		},
 	}
 	cmd.Flags().StringVar(&feedback, "feedback", "", usage)
@@ -564,10 +556,10 @@ const optionalFeedbackUsage = "optional message for the next step; becomes the g
 // routes continue and stop), the shell's counterpart of the run view's `o`
 // picker. The outcome is normalized the way edges are stored, trimmed and
 // lower-cased, and then takes the same path as approve, so the refusals
-// are decideGate's: not waiting, not a gate, already decided, or an
+// are checkGate's: not waiting, not a gate, already decided, or an
 // outcome the gate does not route, naming the ones it does. --feedback is
 // the gate's deliverable exactly as on approve.
-func newWorkflowDecideCmd(open openWorkflowStore) *cobra.Command {
+func newWorkflowDecideCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	var feedback string
 	cmd := &cobra.Command{
 		Use:   "decide <run-id> <outcome>",
@@ -582,7 +574,7 @@ func newWorkflowDecideCmd(open openWorkflowStore) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return settleGate(cmd, open, runID, outcome, feedback)
+			return settleGate(cmd, open, dbPath(), runID, outcome, feedback)
 		},
 	}
 	cmd.Flags().StringVar(&feedback, "feedback", "", optionalFeedbackUsage)
@@ -591,10 +583,15 @@ func newWorkflowDecideCmd(open openWorkflowStore) *cobra.Command {
 
 // settleGate is the body approve, reject and decide share: decideGate
 // against the opened store, then one line naming the gate and outcome.
-func settleGate(cmd *cobra.Command, open openWorkflowStore, runID int64, outcome, feedback string) error {
+func settleGate(cmd *cobra.Command, open openWorkflowStore, dbPath string, runID int64, outcome, feedback string) error {
 	return withWorkflowStore(cmd, open, func(ctx context.Context, s WorkflowStore) error {
-		name, err := decideGate(ctx, s, runID, outcome, feedback)
+		name, err := checkGate(ctx, s, runID, outcome)
 		if err != nil {
+			return err
+		}
+		if err := withRuns(dbPath, func(runs RunControl) error {
+			return runs.Decide(ctx, runID, outcome, feedback)
+		}); err != nil {
 			return err
 		}
 		msg := fmt.Sprintf("run %d: %s %s", runID, name, outcome)
@@ -606,11 +603,12 @@ func settleGate(cmd *cobra.Command, open openWorkflowStore, runID int64, outcome
 	})
 }
 
-// decideGate settles the gate runID is waiting at on outcome and returns
-// the gate's name. It refuses, saying which: a run that has ended or is
-// not waiting for review, a current step that is not a gate, a gate
-// already decided, or an outcome the gate's edges do not route.
-func decideGate(ctx context.Context, s WorkflowStore, runID int64, outcome, feedback string) (string, error) {
+// checkGate returns the name of the gate runID is waiting at, refusing,
+// saying which: a run that has ended or is not waiting for review, a
+// current step that is not a gate, a gate already decided, or an outcome
+// the gate's edges do not route. The daemon has the last word, should the
+// answer change in between.
+func checkGate(ctx context.Context, s WorkflowStore, runID int64, outcome string) (string, error) {
 	run, err := s.GetRun(ctx, runID)
 	if err != nil {
 		return "", err
@@ -649,22 +647,18 @@ func decideGate(ctx context.Context, s WorkflowStore, runID int64, outcome, feed
 				strings.Join(outcomes, ", "), outcome)
 		}
 	}
-	if err := s.FinishStepRun(ctx, sr.ID, outcome, feedback); err != nil {
-		return "", err
-	}
 	return st.Name, nil
 }
 
 // --- pause / cancel -------------------------------------------------------
 
-// newWorkflowPauseCmd writes paused on a live run. The runner polls for it,
-// SIGTERMs the step (its session stays resumable) and exits; `resume`
-// starts a fresh runner. A pending run has no runner to stop yet and an
+// newWorkflowPauseCmd pauses a live run: the daemon stops the step (its
+// session stays resumable). A pending run has nothing to stop yet and an
 // ended one nothing to pause; both are refused saying so.
-func newWorkflowPauseCmd(open openWorkflowStore) *cobra.Command {
+func newWorkflowPauseCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "pause <run-id>",
-		Short: "Pause a live run; its runner stops the current step and exits",
+		Short: "Pause a live run, stopping the current step",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runID, err := parseRunID(args[0])
@@ -678,11 +672,11 @@ func newWorkflowPauseCmd(open openWorkflowStore) *cobra.Command {
 				}
 				switch run.State {
 				case workflow.RunRunning, workflow.RunWaitingReview:
-					if err := s.SetRunState(ctx, runID, workflow.RunPaused); err != nil {
+					if err := withRuns(dbPath(), func(runs RunControl) error { return runs.Pause(ctx, runID) }); err != nil {
 						return err
 					}
 					fmt.Fprintf(cmd.OutOrStdout(),
-						"paused run %d; the runner stops the step on its next poll (tend workflow resume %d to continue)\n",
+						"paused run %d (tend workflow resume %d to continue)\n",
 						runID, runID)
 					return nil
 				case workflow.RunPaused:
@@ -697,13 +691,12 @@ func newWorkflowPauseCmd(open openWorkflowStore) *cobra.Command {
 	}
 }
 
-// newWorkflowCancelCmd writes cancelled. The runner polls for it and
-// kills the step; a paused run, or one whose runner died, simply ends.
-// Terminal is final: a run that has ended is refused.
-func newWorkflowCancelCmd(open openWorkflowStore) *cobra.Command {
+// newWorkflowCancelCmd cancels a run, killing its step. Terminal is final:
+// a run that has ended is refused.
+func newWorkflowCancelCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "cancel <run-id>",
-		Short: "Cancel a run; its runner kills the current step and exits",
+		Short: "Cancel a run, killing the current step",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runID, err := parseRunID(args[0])
@@ -718,7 +711,7 @@ func newWorkflowCancelCmd(open openWorkflowStore) *cobra.Command {
 				if run.State.Terminal() {
 					return fmt.Errorf("run %d has already %s", runID, run.State)
 				}
-				if err := s.SetRunState(ctx, runID, workflow.RunCancelled); err != nil {
+				if err := withRuns(dbPath(), func(runs RunControl) error { return runs.Cancel(ctx, runID) }); err != nil {
 					return err
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "cancelled run %d\n", runID)
@@ -730,17 +723,16 @@ func newWorkflowCancelCmd(open openWorkflowStore) *cobra.Command {
 
 // --- run / resume ---------------------------------------------------------
 
-// newWorkflowRunCmd is the runner itself. It claims the run, drives it to
-// a terminal state (or a pause), and exits; its progress goes to stdout
-// -- the tmux pane -- and to runner.log in the run's log directory, so
-// what it said survives the pane. SIGINT, SIGTERM and SIGHUP (what
-// `tmux kill-session` delivers) cancel the runner's context, which
-// SIGTERMs the step's claude and leaves the run for `resume`.
+// newWorkflowRunCmd is the runner the releases before the daemon hosted in
+// tmux, one per run. Nothing starts it now. It drives a run to a terminal
+// state (or a pause) and exits; its progress goes to stdout and to
+// runner.log. SIGINT, SIGTERM and SIGHUP (what `tmux kill-session`
+// delivers) cancel its context, which SIGTERMs the step's claude.
 func newWorkflowRunCmd(open openWorkflowStore) *cobra.Command {
 	var takeover bool
 	cmd := &cobra.Command{
 		Use:    "run <run-id>",
-		Short:  "Drive one workflow run (the runner; hosted in tmux by `start` and the TUI)",
+		Short:  "Drive one workflow run outside the daemon",
 		Hidden: true,
 		Args:   cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -765,18 +757,17 @@ func newWorkflowRunCmd(open openWorkflowStore) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&takeover, "takeover", false,
-		"re-enter a run left running or waiting by a runner that died (set by `tend workflow resume`)")
+		"re-enter a run left running or waiting by a runner that died")
 	return cmd
 }
 
-// newWorkflowResumeCmd starts a fresh runner for a run whose runner is
-// gone: paused by the user, or left running by a runner that died with
-// its host or tmux server. A run that has ended, or whose runner is
+// newWorkflowResumeCmd sends a paused run on, or hands the daemon one left
+// by a tmux runner that died. A run that has ended, or whose runner is
 // still alive, is refused with a message saying which.
 func newWorkflowResumeCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "resume <run-id>",
-		Short: "Re-enter a run whose runner died or was paused",
+		Short: "Continue a paused run",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			runID, err := parseRunID(args[0])
@@ -784,32 +775,34 @@ func newWorkflowResumeCmd(open openWorkflowStore, dbPath func() string) *cobra.C
 				return err
 			}
 			return withWorkflowStore(cmd, open, func(ctx context.Context, s WorkflowStore) error {
-				name, err := runner.Resume(ctx, s, runID, dbPath())
-				if err != nil {
+				if _, err := s.GetRun(ctx, runID); err != nil {
 					return err
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "resumed run %d in tmux session %s (tmux -L %s attach -t %s to watch)\n",
-					runID, name, agent.SocketName, name)
+				if err := withRuns(dbPath(), func(runs RunControl) error {
+					return runs.Resume(ctx, runID, false)
+				}); err != nil {
+					return err
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "resumed run %d\n  %s\n", runID, followHint(runID))
 				return nil
 			})
 		},
 	}
 }
 
-// newWorkflowRetryCmd re-enters a failed run at the step that failed
-// (runner.Retry): the run goes back to paused and a fresh runner takes it
-// over. By default the failed step's session is continued and told what
-// went wrong; --fresh starts the step over on a new session from its
-// recorded prompt. Either way it is the same step run and iteration, and
-// the step runs with the model and permission mode its step has now, so
-// fixing the step first is enough. A run that has not failed is refused
-// saying so (a paused one is `resume`d), as is one whose runner is alive.
+// newWorkflowRetryCmd re-enters a failed run at the step that failed. By
+// default the failed step's session is continued and told what went wrong;
+// --fresh starts the step over on a new session from its recorded prompt.
+// Either way it is the same step run and iteration, and the step runs with
+// the model and permission mode its step has now, so fixing the step first
+// is enough. A run that has not failed is refused saying so (a paused one
+// is `resume`d).
 func newWorkflowRetryCmd(open openWorkflowStore, dbPath func() string) *cobra.Command {
 	var fresh bool
 	cmd := &cobra.Command{
 		Use:   "retry <run-id> [--fresh]",
 		Short: "Retry a failed run at the step that failed",
-		Long: "Take a failed run back to paused and start a runner that re-enters it at the step that failed. " +
+		Long: "Take a failed run back to the step that failed. " +
 			"Without --fresh the step's existing claude session is continued with a turn that quotes the failure " +
 			"(a step that ended without calling finish_step, or hit an error, picks up where it was). " +
 			"With --fresh the step is started over from its recorded prompt on a new session. " +
@@ -823,19 +816,24 @@ func newWorkflowRetryCmd(open openWorkflowStore, dbPath func() string) *cobra.Co
 				return err
 			}
 			return withWorkflowStore(cmd, open, func(ctx context.Context, s WorkflowStore) error {
-				name, err := retryRunner(ctx, s, runID, dbPath(), fresh)
+				run, err := s.GetRun(ctx, runID)
 				if err != nil {
-					if errors.Is(err, workflow.ErrRunNotFailed) {
-						return fmt.Errorf("%w; only a failed run is retried (tend workflow resume for a paused one)", err)
-					}
+					return err
+				}
+				if run.State != workflow.RunFailed {
+					return fmt.Errorf("run %d is %s: %w; only a failed run is retried (tend workflow resume for a paused one)",
+						runID, run.State, workflow.ErrRunNotFailed)
+				}
+				if err := withRuns(dbPath(), func(runs RunControl) error {
+					return runs.Retry(ctx, runID, fresh)
+				}); err != nil {
 					return err
 				}
 				how := "continuing the failed step's session"
 				if fresh {
 					how = "starting the failed step over"
 				}
-				fmt.Fprintf(cmd.OutOrStdout(), "retrying run %d, %s, in tmux session %s (tmux -L %s attach -t %s to watch)\n",
-					runID, how, name, agent.SocketName, name)
+				fmt.Fprintf(cmd.OutOrStdout(), "retrying run %d, %s\n  %s\n", runID, how, followHint(runID))
 				return nil
 			})
 		},
