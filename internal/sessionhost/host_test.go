@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -198,6 +199,13 @@ func (r *rig) answer(a api.Approval, option string) error {
 	}, nil)
 }
 
+// sent waits until the agent has been given a prompt: a session reads as
+// working from the moment one is queued.
+func (r *rig) sent(text string) {
+	r.t.Helper()
+	r.eventually("the agent to get "+text, func() bool { return slices.Contains(r.did("prompts.txt"), text) })
+}
+
 // did is what the fake agent recorded in a file.
 func (r *rig) did(name string) []string { return lines(filepath.Join(r.cwd, name)) }
 
@@ -303,7 +311,7 @@ func TestSessionLifecycle(t *testing.T) {
 			if err := r.prompt(sess.ID, "slow 200"); err != nil {
 				t.Fatal(err)
 			}
-			r.status(sess.ID, api.StatusWorking)
+			r.sent("slow 200")
 			if err := r.act(api.MethodSessionInterrupt, sess.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -489,7 +497,7 @@ func TestKillingTheDaemon(t *testing.T) {
 	t.Run("mid-reply", func(t *testing.T) {
 		r := newRig(t, "")
 		sess := r.start("one", "slow 40")
-		r.status(sess.ID, api.StatusWorking)
+		r.sent("slow 40")
 		r.kill()
 		r.revive()
 		r.status(sess.ID, api.StatusIdle)
@@ -499,7 +507,7 @@ func TestKillingTheDaemon(t *testing.T) {
 	t.Run("turn ends with no daemon", func(t *testing.T) {
 		r := newRig(t, "")
 		sess := r.start("one", "slow 10")
-		r.status(sess.ID, api.StatusWorking)
+		r.sent("slow 10")
 		r.kill()
 		r.eventually("the turn to end", func() bool { return len(r.did("ran.txt")) == 1 })
 		time.Sleep(100 * time.Millisecond)
@@ -656,7 +664,7 @@ func TestSilentAgent(t *testing.T) {
 		r := newRig(t, "")
 		r.flag("ignore-cancel", true)
 		sess := r.start("one", "slow 1000")
-		r.status(sess.ID, api.StatusWorking)
+		r.sent("slow 1000")
 		if err := r.act(api.MethodSessionStop, sess.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -667,7 +675,7 @@ func TestSilentAgent(t *testing.T) {
 		t.Setenv(envAnswer, "4s")
 		r := newRig(t, "")
 		sess := r.start("one", "slow 1000")
-		r.status(sess.ID, api.StatusWorking)
+		r.sent("slow 1000")
 		r.flag("hang-mode", true)
 		changed := make(chan error, 1)
 		go func() {
