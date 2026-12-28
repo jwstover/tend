@@ -101,6 +101,7 @@ func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, op
 	root.AddCommand(newSessionCmd(openTaskHere, func() string { return resolveDBPath(dbPath) }))
 	root.AddCommand(newDaemonCmd(runDaemon, func() string { return resolveDBPath(dbPath) }))
 	root.AddCommand(newAuthCmd())
+	root.AddCommand(newHoldCmd())
 	root.AddCommand(newLsCmd(openHere))
 	root.AddCommand(newProjectsCmd(openHere))
 	root.AddCommand(newStandupCmd(openHere))

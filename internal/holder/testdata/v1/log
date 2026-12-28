@@ -1,0 +1,4 @@
+> new {"id":"new","method":"session/new"}
+< {"id":"new","result":{}}
+? something newer
+! {"reason":"exited","detail":"exit status 1","exit_code":1}
