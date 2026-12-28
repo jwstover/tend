@@ -59,6 +59,7 @@ type driver struct {
 	cause   error         // why it was stopped; read after gone
 
 	// Owned by the driver's goroutine.
+	rec        recorder
 	conv       *conversation
 	conn       *holder.Conn
 	offset     int64 // how far the log had been applied when attached
@@ -151,6 +152,7 @@ func (d *driver) run(ctx context.Context) {
 			return
 		case rec := <-records:
 			events := d.conv.apply(rec)
+			d.record(ctx, rec)
 			if len(events) > 0 {
 				d.active = time.Now()
 				if err := d.save(ctx, rec.Next, events); err != nil {
@@ -600,6 +602,7 @@ func (d *driver) announce(ctx context.Context, sess task.Session) error {
 			return err
 		}
 		d.setup.sessionID, d.offset = made.ID, d.conv.next
+		d.saveWaiting(ctx)
 	} else {
 		u := task.SessionUpdate{
 			Offset: max(d.conv.next, d.offset), Status: d.status(), Model: model, Mode: mode, ExternalID: externalID,
@@ -786,13 +789,13 @@ func (d *driver) died(ctx context.Context) {
 	d.fail(ctx, unavailable("%s", why))
 }
 
-// remove stops the holder and deletes its log.
-// TODO(owner): save the transcript first (tend task #333).
+// remove saves what is left of the holder's log, then stops the holder and
+// deletes the log.
 func (d *driver) remove(ctx context.Context) {
 	if d.conn != nil {
 		_ = d.conn.Close()
 	}
-	if err := d.holder.Remove(context.WithoutCancel(ctx)); err != nil {
+	if err := d.h.removeHolder(ctx, d.holder); err != nil {
 		d.log.error("removing a holder", err)
 	}
 }

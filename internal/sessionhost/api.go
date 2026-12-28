@@ -48,6 +48,7 @@ func (h *Host) Options(o daemon.Options) daemon.Options {
 	actions[api.MethodApprovalAnswer] = h.answerAction(actions[api.MethodApprovalAnswer])
 	handlers[api.MethodSessionList] = h.sessionList
 	handlers[api.MethodSessionGet] = h.sessionGet
+	handlers[api.MethodSessionTranscript] = h.sessionTranscript
 	handlers[api.MethodApprovalList] = h.approvalList(handlers[api.MethodApprovalList])
 	o.Actions, o.Handlers = actions, handlers
 	o.Snapshot = h.snapshot(o.Snapshot)
@@ -295,8 +296,12 @@ func (h *Host) ensure(ctx context.Context, sessionID int64, key string) (*driver
 			if _, err := h.store.ReleaseSession(ctx, sess.ID, sess.Holder, sess.Status, ""); err != nil {
 				return nil, err
 			}
+			h.neverStarted(ctx, sess.ID, sess.Holder)
 			sess.Holder = ""
 		}
+	}
+	if err := h.finishEarlier(ctx, sess.ID, key); err != nil {
+		return nil, err
 	}
 	if err := checkDir(sess.Cwd); err != nil {
 		return nil, err
@@ -317,6 +322,7 @@ func (h *Host) ensure(ctx context.Context, sessionID int64, key string) (*driver
 	if err != nil {
 		if ctx.Err() == nil {
 			_, _ = h.store.ReleaseSession(ctx, sess.ID, key, sess.Status, err.Error())
+			h.neverStarted(ctx, sess.ID, key)
 		}
 		return nil, err
 	}

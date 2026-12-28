@@ -21,6 +21,7 @@ import (
 
 	"github.com/jwstover/tend/internal/acp"
 	"github.com/jwstover/tend/internal/acpagent"
+	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/task"
 )
@@ -41,6 +42,13 @@ type Store interface {
 	PermissionByRPC(ctx context.Context, holder, rpcID string) (task.SessionPermission, bool, error)
 	SessionBrief(ctx context.Context, taskID int64) (task.SessionBrief, error)
 	ListProjects(ctx context.Context) ([]task.Project, error)
+
+	HolderTranscript(ctx context.Context, holder string) (task.HolderTranscript, bool, error)
+	SessionTranscript(ctx context.Context, sessionID int64) (task.SessionTranscript, error)
+	UnfinishedTranscripts(ctx context.Context) ([]string, error)
+	CommitTranscript(ctx context.Context, t task.HolderTranscript) (bool, error)
+	PromptDevice(ctx context.Context, sessionID, promptID int64) (string, error)
+	SweepTranscripts(ctx context.Context) error
 }
 
 // txStore is what a Write action writes through, and what records are read
@@ -88,6 +96,7 @@ type Host struct {
 	mcp func(taskID int64) acp.MCPServer
 
 	store   Store
+	dbPath  string // which the transcripts are kept beside
 	holders Holders
 	// found are the holders there were when the daemon started.
 	found []*holder.Holder
@@ -97,9 +106,11 @@ type Host struct {
 	wg     sync.WaitGroup
 	wake   chan struct{}
 
-	mu      sync.Mutex
-	drivers map[string]*driver // by holder
-	locks   map[int64]*sync.Mutex
+	mu       sync.Mutex
+	drivers  map[string]*driver // by holder
+	locks    map[int64]*sync.Mutex
+	files    map[int64]*sync.Mutex        // by session: who writes its transcript
+	partials map[int64]api.TranscriptItem // by session: the message being written
 
 	sentSessions    map[int64]string // Work's own
 	sentPermissions map[int64]string
@@ -130,6 +141,7 @@ func New(c Config) *Host {
 		answerTimeout: c.AnswerTimeout, stopTimeout: c.StopTimeout,
 		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1),
 		drivers: map[string]*driver{}, locks: map[int64]*sync.Mutex{},
+		files: map[int64]*sync.Mutex{}, partials: map[int64]api.TranscriptItem{},
 		sentSessions: map[int64]string{}, sentPermissions: map[int64]string{},
 	}
 	if h.idleAfter <= 0 {
@@ -154,6 +166,7 @@ func New(c Config) *Host {
 // running or ended when the daemon started.
 func (h *Host) Attach(s Store, dbPath string, holders Holders, found []*holder.Holder) {
 	h.store, h.holders, h.found = s, holders, found
+	h.dbPath = dbPath
 	h.mcp = tendMCP(dbPath)
 }
 
@@ -316,11 +329,12 @@ func (h *Host) attachHeld(ctx context.Context, sess task.Session) {
 	switch {
 	case outcome == holder.NotCreated:
 		release("the agent was never started")
+		h.neverStarted(ctx, sess.ID, sess.Holder)
 	case outcome != holder.Created:
 		h.log.Error("cannot tell whether a session has its holder", "session", sess.ID)
 	case !ok:
 		release("this tend cannot run the agent " + sess.Agent)
-		if err := hd.Remove(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := h.removeHolder(ctx, hd); err != nil && !errors.Is(err, context.Canceled) {
 			h.log.Error("removing a holder", "session", sess.ID, "err", err)
 		}
 	default:

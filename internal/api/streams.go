@@ -26,7 +26,7 @@ func Streams() []Stream {
 			Resume: "byte offset", SlowReader: "waits",
 		},
 		{
-			Name: "transcript", Access: AccessOpen,
+			Name: "transcript", Access: AccessOpen, OpenedBy: MethodSessionTranscript,
 			Resume: "byte offset", SlowReader: "waits", Item: reflect.TypeFor[TranscriptItem](),
 		},
 		{
