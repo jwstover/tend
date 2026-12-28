@@ -73,6 +73,8 @@ type Session struct {
 	LastActiveAt   time.Time    `json:"last_active_at"`
 	StartedBy      Actor        `json:"started_by"`
 	Can            []Capability `json:"can"`
+	// Error is why the session last stopped, when nobody asked it to.
+	Error string `json:"error,omitempty"`
 }
 
 // TerminalSize is a terminal's size in cells.
