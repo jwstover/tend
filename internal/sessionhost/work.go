@@ -61,6 +61,7 @@ func (h *Host) run(ctx context.Context, bus daemon.Bus, changed <-chan struct{})
 		case <-ctx.Done():
 		case <-changed:
 			h.kickAll()
+			h.takeUp(ctx)
 		case <-h.wake:
 		}
 	}
@@ -77,7 +78,9 @@ func (h *Host) recover(ctx context.Context) {
 	has := map[string]bool{}
 	for _, sess := range held {
 		has[sess.Holder] = true
+		unlock := h.lock(sess.ID)
 		h.attachHeld(ctx, sess)
+		unlock()
 	}
 	for _, hd := range h.found {
 		// One started for a request still being settled has a driver.
@@ -85,6 +88,25 @@ func (h *Host) recover(ctx context.Context) {
 			continue
 		}
 		h.wg.Go(func() { h.removeOrphan(ctx, hd) })
+	}
+}
+
+// takeUp drives again any session whose driver gave up, over a database
+// error say: without one, nothing asked of it reaches its agent. A session
+// something is working on is left to it.
+func (h *Host) takeUp(ctx context.Context) {
+	held, err := h.store.HeldSessions(ctx)
+	if err != nil {
+		return
+	}
+	for _, sess := range held {
+		if h.driverOf(sess.Holder) != nil {
+			continue
+		}
+		if m := h.mutex(sess.ID); m.TryLock() {
+			h.attachHeld(ctx, sess)
+			m.Unlock()
+		}
 	}
 }
 

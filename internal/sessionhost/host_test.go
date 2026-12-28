@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -48,16 +49,7 @@ func newRig(t *testing.T, idle string) *rig {
 	}
 	s.Close()
 	r.taskID = api.TaskID(strconv.FormatInt(made.ID, 10))
-	r.client, err = daemonclient.Dial(ctx, daemonclient.Options{
-		DBPath: r.db, Version: "1.0.0",
-		Command: func(db string) (*exec.Cmd, error) {
-			self, err := os.Executable()
-			return exec.Command(self, roleDaemon, db), err
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	r.client = r.dial()
 	t.Cleanup(func() {
 		if t.Failed() {
 			log, _ := os.ReadFile(r.db + ".daemon.log")
@@ -65,6 +57,10 @@ func newRig(t *testing.T, idle string) *rig {
 		}
 		_ = r.client.Stop(context.Background())
 		r.client.Close()
+		// The daemon is another process: a race it found is only in its log.
+		if log, _ := os.ReadFile(r.db + ".daemon.log"); strings.Contains(string(log), "DATA RACE") {
+			t.Errorf("data race in the daemon:\n%s", log)
+		}
 		m, err := holder.NewManager(r.db, nil)
 		if err != nil {
 			return
@@ -75,6 +71,23 @@ func newRig(t *testing.T, idle string) *rig {
 		}
 	})
 	return r
+}
+
+// dial is another client of the rig's daemon.
+func (r *rig) dial() *daemonclient.Client {
+	r.t.Helper()
+	c, err := daemonclient.Dial(context.Background(), daemonclient.Options{
+		DBPath: r.db, Version: "1.0.0",
+		Command: func(db string) (*exec.Cmd, error) {
+			self, err := os.Executable()
+			return exec.Command(self, roleDaemon, db), err
+		},
+	})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	r.t.Cleanup(func() { c.Close() })
+	return c
 }
 
 // kill kills the daemon outright. The next call starts another.
@@ -619,6 +632,125 @@ func TestEvents(t *testing.T) {
 			}
 		case <-ctx.Done():
 			t.Fatalf("snapshot %v, blocked %v, approval %v", snapshot, blocked, asked)
+		}
+	}
+}
+
+func TestSilentAgent(t *testing.T) {
+	for _, flag := range []string{"hang-init", "hang-mode"} {
+		t.Run(flag, func(t *testing.T) {
+			t.Setenv(envAnswer, "1s")
+			r := newRig(t, "")
+			r.flag(flag, true)
+			err := r.call(api.MethodSessionStart, api.SessionStartParams{
+				RequestID: daemonclient.NewRequestID(), TaskID: r.taskID, Agent: "one", Cwd: r.cwd, Prompt: "say no",
+			}, nil)
+			if kindOf(err) != api.ErrAgentUnavailable || !strings.Contains(err.Error(), "did not get ready") {
+				t.Fatalf("err = %v", err)
+			}
+			r.eventually("the holder to go", func() bool { return r.holders() == 0 })
+			want(t, "prompts", r.did("prompts.txt"))
+		})
+	}
+	t.Run("ignores cancel", func(t *testing.T) {
+		r := newRig(t, "")
+		r.flag("ignore-cancel", true)
+		sess := r.start("one", "slow 1000")
+		r.status(sess.ID, api.StatusWorking)
+		if err := r.act(api.MethodSessionStop, sess.ID); err != nil {
+			t.Fatal(err)
+		}
+		r.status(sess.ID, api.StatusEnded)
+		r.eventually("the holder to go", func() bool { return r.holders() == 0 })
+	})
+	t.Run("a change it does not answer", func(t *testing.T) {
+		t.Setenv(envAnswer, "4s")
+		r := newRig(t, "")
+		sess := r.start("one", "slow 1000")
+		r.status(sess.ID, api.StatusWorking)
+		r.flag("hang-mode", true)
+		changed := make(chan error, 1)
+		go func() {
+			changed <- r.call(api.MethodSessionSetOptions, api.SessionSetOptionsParams{
+				RequestID: daemonclient.NewRequestID(), SessionID: sess.ID, Mode: "yolo",
+			}, nil)
+		}()
+		r.eventually("the change to be sent", func() bool { return len(r.did("config.txt")) == 4 })
+		// Calls of one connection wait their turn: interrupt from another.
+		other := r.dial()
+		if err := other.Call(context.Background(), api.MethodSessionInterrupt,
+			api.SessionActionParams{RequestID: daemonclient.NewRequestID(), SessionID: sess.ID}, nil); err != nil {
+			t.Fatal(err)
+		}
+		r.eventually("the interrupt", func() bool { return len(r.did("cancels.txt")) == 1 })
+		if err := <-changed; err == nil {
+			t.Fatal("the change was accepted")
+		}
+		r.status(sess.ID, api.StatusEnded)
+	})
+}
+
+func TestTwoClientsAnswerAtOnce(t *testing.T) {
+	r := newRig(t, "")
+	sess := r.start("one", "tool 0s")
+	a := r.approval(sess.ID)
+	clients := []*daemonclient.Client{r.client, r.dial()}
+	options := []string{"allow", "reject"}
+	errs := make([]error, len(clients))
+	var wg sync.WaitGroup
+	for i, c := range clients {
+		wg.Go(func() {
+			errs[i] = c.Call(context.Background(), api.MethodApprovalAnswer, api.ApprovalAnswerParams{
+				RequestID: daemonclient.NewRequestID(), ApprovalID: a.ID, OptionID: options[i],
+			}, nil)
+		})
+	}
+	wg.Wait()
+	won := 0
+	if errs[0] != nil {
+		won = 1
+	}
+	var lost *wire.Error
+	if errs[won] != nil || !errors.As(errs[1-won], &lost) || lost.Data.Answer == nil ||
+		lost.Data.Answer.OptionID != options[won] {
+		t.Fatalf("errors = %v", errs)
+	}
+	r.status(sess.ID, api.StatusIdle)
+	want(t, "answers", r.did("answers.txt"), options[won])
+}
+
+func TestTerminalSessionsAreListedAndLeftAlone(t *testing.T) {
+	r := newRig(t, "")
+	ctx := context.Background()
+	s, err := store.Open(ctx, r.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(string(r.taskID), 10, 64)
+	tmux, err := s.CreateSession(ctx, id, "in-tmux", r.cwd, "tmux", "tend-in-tmux")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosted, err := s.CreateHostedSession(ctx, id, "in-devhub", r.cwd, "hosted", "devhub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	var list api.SessionListResult
+	r.must(api.MethodSessionList, api.SessionListParams{TaskID: r.taskID}, &list)
+	if len(list.Sessions) != 2 {
+		t.Fatalf("sessions = %+v", list.Sessions)
+	}
+	for _, sessionID := range []int64{tmux.ID, hosted.ID} {
+		sid := api.SessionID(strconv.FormatInt(sessionID, 10))
+		if got := r.get(sid); got.Agent != "claude" || len(got.Can) != 0 {
+			t.Errorf("session = %+v", got)
+		}
+		if err := r.prompt(sid, "say no"); kindOf(err) != api.ErrUnsupported {
+			t.Errorf("prompt: %v", err)
+		}
+		if err := r.act(api.MethodSessionStop, sid); kindOf(err) != api.ErrUnsupported {
+			t.Errorf("stop: %v", err)
 		}
 	}
 }

@@ -68,6 +68,9 @@ type driver struct {
 	changing   *options
 	active     time.Time // when something last happened
 	recapSince time.Time
+	// When waiting on the agent began: to be ready, to answer a change of
+	// options, to end a turn a stopped session was interrupted in.
+	readySince, changeSince, stopSince time.Time
 }
 
 func (d *driver) name() string { return d.holder.RequestID() }
@@ -137,6 +140,7 @@ func (d *driver) run(ctx context.Context) {
 	tick := time.NewTicker(d.h.tick)
 	defer tick.Stop()
 	d.active = time.Now()
+	d.readySince = d.active
 	over := false
 	if d.conv.next >= d.until {
 		over = d.step(ctx)
@@ -172,7 +176,7 @@ func (d *driver) run(ctx context.Context) {
 				c.done <- wire.Errorf(api.ErrBusy, "the session's options are being changed already")
 				continue
 			}
-			d.changing = c
+			d.changing, d.changeSince = c, time.Now()
 			over = d.step(ctx)
 		case <-d.kick:
 			if d.conv.next >= d.until {
@@ -401,7 +405,12 @@ func (d *driver) step(ctx context.Context) (over bool) {
 			return true
 		}
 		if !ready {
-			return false
+			if time.Since(d.readySince) < d.h.answerTimeout {
+				return false
+			}
+			d.fail(ctx, unavailable("%s did not get ready in %s%s",
+				d.setup.agent.Title(), d.h.answerTimeout, said(d.holder.Stderr())))
+			return true
 		}
 		if err := d.announce(ctx, sess); err != nil {
 			return d.saveFailed(ctx, err)
@@ -415,14 +424,20 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		d.log.error("answering the agent", err)
 		return false
 	}
+	// A change under way holds back a prompt, never an interrupt or a stop.
 	if d.changing != nil {
-		done, err := d.change(ctx)
-		if err != nil {
-			d.fail(ctx, err)
+		switch {
+		case sess.Ending:
+			d.changing.done <- wire.Errorf(api.ErrEnded, "the session is stopping")
+			d.changing = nil
+		case time.Since(d.changeSince) >= d.h.answerTimeout:
+			d.fail(ctx, unavailable("the agent did not answer a change of options, so the session was stopped"))
 			return true
-		}
-		if !done {
-			return false
+		default:
+			if err := d.change(ctx); err != nil {
+				d.fail(ctx, err)
+				return true
+			}
 		}
 	}
 	prompt, open, err := d.h.store.OpenPrompt(ctx, d.setup.sessionID)
@@ -446,10 +461,20 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		if sess.Ending || !open || prompt.ID != id || prompt.Cancel {
 			d.cancelTurn(ctx, turn)
 		}
-		return false
+		if !sess.Ending {
+			return false
+		}
+		if d.stopSince.IsZero() {
+			d.stopSince = time.Now()
+		}
+		if time.Since(d.stopSince) < d.h.stopTimeout {
+			return false
+		}
+		d.end(ctx) // it ignored the interrupt; there is no recap to be had
+		return true
 	}
 	d.recapSince = time.Time{}
-	idle := !open && len(d.conv.permissions) == 0 && time.Since(d.active) >= d.h.idleAfter
+	idle := !open && d.changing == nil && len(d.conv.permissions) == 0 && time.Since(d.active) >= d.h.idleAfter
 	switch {
 	case sess.Ending || idle:
 		key := keyRecap + d.conv.lastPrompt
@@ -464,7 +489,7 @@ func (d *driver) step(ctx context.Context) (over bool) {
 			return false // not in the log yet
 		}
 		return d.close(ctx, sess)
-	case open && prompt.State == task.PromptQueued:
+	case open && d.changing == nil && prompt.State == task.PromptQueued:
 		d.request(keyPrompt+strconv.FormatInt(prompt.ID, 10), acp.MethodPrompt, acp.PromptParams{
 			SessionID: sess.ExternalID, Prompt: []acp.Content{acp.Text(prompt.Text)},
 		})
@@ -638,14 +663,14 @@ func (d *driver) cancelTurn(ctx context.Context, turn string) {
 	}
 }
 
-// change carries a change of options forward. done reports that it is over,
-// however it went; an error stops the session, whose mode is then unknown.
-func (d *driver) change(ctx context.Context) (done bool, err error) {
+// change carries a change of options forward, answering whoever asked once
+// it is over. An error stops the session, whose mode is then unknown.
+func (d *driver) change(ctx context.Context) error {
 	c := d.changing
-	finish := func(err error) (bool, error) {
+	finish := func(err error) error {
 		c.done <- err
 		d.changing = nil
-		return true, nil
+		return nil
 	}
 	sess, err := d.h.store.GetSession(ctx, d.setup.sessionID)
 	if err != nil {
@@ -664,16 +689,15 @@ func (d *driver) change(ctx context.Context) (done bool, err error) {
 			}
 			if !d.conv.confirmed(key, option.id) {
 				err := unavailable("the agent did not confirm %s %q, so the session was stopped", option.id, d.conv.sent[key])
-				c.done <- err
-				d.changing = nil
-				return false, err
+				_ = finish(err)
+				return err
 			}
 			continue
 		}
 		d.request(key, acp.MethodSetConfig, acp.SetConfigParams{
 			SessionID: sess.ExternalID, ConfigID: option.id, Value: firstOf(option.want, option.have),
 		})
-		return false, nil
+		return nil
 	}
 	u := task.SessionUpdate{
 		Offset: max(d.conv.next, d.offset),
@@ -753,8 +777,8 @@ func (d *driver) died(ctx context.Context) {
 	if end.Detail != "" {
 		why += ": " + end.Detail
 	}
-	if said := tail(d.holder.Stderr()); said != "" && !d.isReady {
-		why += ": " + said
+	if !d.isReady {
+		why += said(d.holder.Stderr())
 	}
 	if d.conv.turn != "" {
 		why += " (partway through a reply)"
@@ -791,6 +815,14 @@ func (d *driver) explain(e *acp.Error) error {
 
 func unavailable(format string, a ...any) error {
 	return wire.Errorf(api.ErrAgentUnavailable, format, a...)
+}
+
+// said is what to add to a message of what the agent wrote last.
+func said(stderr string) string {
+	if line := tail(stderr); line != "" {
+		return ": " + line
+	}
+	return ""
 }
 
 // tail is the last line an agent wrote to its stderr.

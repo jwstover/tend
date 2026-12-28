@@ -68,7 +68,13 @@ type Holders interface {
 const (
 	DefaultIdleAfter    = 30 * time.Minute
 	DefaultRecapTimeout = 90 * time.Second
-	defaultTick         = 2 * time.Second
+	// DefaultAnswerTimeout bounds what an agent is given to get ready, or
+	// to answer a change of its options.
+	DefaultAnswerTimeout = 2 * time.Minute
+	// DefaultStopTimeout is how long a stopped session waits for its
+	// agent to end the turn it was interrupted in.
+	DefaultStopTimeout = 15 * time.Second
+	defaultTick        = 2 * time.Second
 )
 
 // Host is the daemon's sessions.
@@ -77,6 +83,7 @@ type Host struct {
 	log    *slog.Logger
 
 	idleAfter, recapTimeout, tick time.Duration
+	answerTimeout, stopTimeout    time.Duration
 	// MCP is the MCP server a session on a task is given.
 	mcp func(taskID int64) acp.MCPServer
 
@@ -105,6 +112,8 @@ type Config struct {
 	Logger       *slog.Logger
 	IdleAfter    time.Duration
 	RecapTimeout time.Duration
+	// AnswerTimeout and StopTimeout bound waiting on a silent agent.
+	AnswerTimeout, StopTimeout time.Duration
 	// Tick is how often a driver looks for what has fallen due.
 	Tick time.Duration
 }
@@ -118,6 +127,7 @@ func New(c Config) *Host {
 	h := &Host{
 		agents: c.Agents, log: c.Logger,
 		idleAfter: c.IdleAfter, recapTimeout: c.RecapTimeout, tick: c.Tick,
+		answerTimeout: c.AnswerTimeout, stopTimeout: c.StopTimeout,
 		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1),
 		drivers: map[string]*driver{}, locks: map[int64]*sync.Mutex{},
 		sentSessions: map[int64]string{}, sentPermissions: map[int64]string{},
@@ -127,6 +137,12 @@ func New(c Config) *Host {
 	}
 	if h.recapTimeout <= 0 {
 		h.recapTimeout = DefaultRecapTimeout
+	}
+	if h.answerTimeout <= 0 {
+		h.answerTimeout = DefaultAnswerTimeout
+	}
+	if h.stopTimeout <= 0 {
+		h.stopTimeout = DefaultStopTimeout
 	}
 	if h.tick <= 0 {
 		h.tick = defaultTick
@@ -242,15 +258,20 @@ func (d *driver) poke() {
 
 // lock serializes what starts and stops one session's holders.
 func (h *Host) lock(sessionID int64) (unlock func()) {
+	m := h.mutex(sessionID)
+	m.Lock()
+	return m.Unlock
+}
+
+func (h *Host) mutex(sessionID int64) *sync.Mutex {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	m := h.locks[sessionID]
 	if m == nil {
 		m = &sync.Mutex{}
 		h.locks[sessionID] = m
 	}
-	h.mu.Unlock()
-	m.Lock()
-	return m.Unlock
+	return m
 }
 
 // wait waits for a driver's session to be ready.
@@ -278,9 +299,9 @@ type logger struct {
 func (l *logger) warn(msg string, err error)  { l.log.Warn(msg, "holder", l.holder, "err", err) }
 func (l *logger) error(msg string, err error) { l.log.Error(msg, "holder", l.holder, "err", err) }
 
-// attachHeld drives a session an earlier daemon left with a holder.
+// attachHeld drives a session left with a holder and no driver. The caller
+// holds the session's lock.
 func (h *Host) attachHeld(ctx context.Context, sess task.Session) {
-	defer h.lock(sess.ID)()
 	sess, err := h.store.GetSession(ctx, sess.ID)
 	if err != nil || sess.Holder == "" || h.driverOf(sess.Holder) != nil {
 		return

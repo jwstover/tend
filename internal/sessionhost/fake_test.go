@@ -35,6 +35,7 @@ const (
 	roleAgent  = "fake-agent"
 	roleDaemon = "fake-daemon"
 	envIdle    = "TEND_TEST_IDLE"
+	envAnswer  = "TEND_TEST_ANSWER"
 )
 
 func TestMain(m *testing.M) {
@@ -77,11 +78,15 @@ func (f fakeAgent) Command(context.Context) (acpagent.Command, error) {
 func runDaemon(ctx context.Context, dbPath string) error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	idle, _ := time.ParseDuration(os.Getenv(envIdle))
+	answer, _ := time.ParseDuration(os.Getenv(envAnswer))
 	sessions := sessionhost.New(sessionhost.Config{
 		Agents:    map[string]acpagent.Agent{"one": fakeAgent{"one"}, "two": fakeAgent{"two"}},
 		Logger:    log,
 		IdleAfter: idle,
 		Tick:      100 * time.Millisecond,
+
+		AnswerTimeout: answer,
+		StopTimeout:   time.Second,
 	})
 	runs := runhost.New(&runner.ProcExec{}, log)
 	return daemon.Run(ctx, sessions.Options(runs.Options(daemon.Options{
@@ -168,6 +173,9 @@ func runFake() {
 			record("answers.txt", answer)
 			f.answers <- answer
 		case "initialize":
+			if flag("hang-init") {
+				continue
+			}
 			f.reply(m.ID, map[string]any{"protocolVersion": 1})
 		case "session/new", "session/resume":
 			record("opened.txt", m.Method+" mcp="+strconv.Itoa(len(p.MCPServers))+" system="+strconv.FormatBool(len(p.SystemPrompt) > 0))
@@ -186,6 +194,9 @@ func runFake() {
 			f.reply(m.ID, map[string]any{"sessionId": f.session, "configOptions": f.options()})
 		case "session/set_config_option":
 			record("config.txt", p.ConfigID+"="+p.Value)
+			if flag("hang-" + p.ConfigID) {
+				continue
+			}
 			switch {
 			case flag("refuse-"+p.ConfigID) || p.Value == "nonsense":
 				f.send(rpc{ID: m.ID, Error: map[string]any{"code": -32602, "message": "Invalid value"}})
@@ -210,6 +221,9 @@ func runFake() {
 			go f.turn(m.ID, text)
 		case "session/cancel":
 			record("cancels.txt", "cancel")
+			if flag("ignore-cancel") {
+				continue
+			}
 			f.cancelled <- struct{}{}
 		}
 	}
