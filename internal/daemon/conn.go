@@ -154,6 +154,11 @@ func (c *conn) respond(m wire.Message, then func()) bool {
 		c.s.log.Error("encoding a response", "err", err)
 		return false
 	}
+	if len(body) > wire.MaxBody {
+		// Writing it would end the connection, which reads as a lost one.
+		return c.respond(wire.Message{ID: m.ID, Error: &wire.Error{
+			Code: wire.CodeInternal, Message: "the answer is too large to send"}}, then)
+	}
 	c.mu.Lock()
 	switch {
 	case c.gone:
