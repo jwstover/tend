@@ -157,7 +157,11 @@ func (m Machine) Node(ctx context.Context) (string, error) {
 
 // sessionVars mark a process as running inside a Claude Code session: a
 // daemon started from one must not pass that on.
-var sessionVars = []string{"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION"}
+var sessionVars = []string{
+	"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION",
+	"CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_SESSION_ATTENDED",
+	"CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_PID", "CLAUDE_EFFORT",
+}
 
 // env is the daemon's environment with set applied. The user's own
 // variables, API keys among them, go through.
@@ -289,7 +293,7 @@ func (claude) Meta() map[string]any {
 }
 
 func (claude) SignIn() string {
-	return "Claude is not signed in: run `claude` and sign in there, or set ANTHROPIC_API_KEY and `tend daemon restart`"
+	return "Claude is not signed in, or its API key was refused: run `claude` and sign in there, or set ANTHROPIC_API_KEY and `tend daemon restart`"
 }
 
 // ---- codex -----------------------------------------------------------------
@@ -356,7 +360,7 @@ func codexConfig(have string) (string, error) {
 }
 
 func (codex) SignIn() string {
-	return "Codex is not signed in: run `codex login`, then try again"
+	return "Codex is not signed in: run `codex login` (with an API key: `printenv OPENAI_API_KEY | codex login --with-api-key`), then try again"
 }
 
 // older reports whether dotted version v is before min. An unreadable one
