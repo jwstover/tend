@@ -97,7 +97,7 @@ Every feature decision defers to this principle. If a feature adds friction to c
 - `golang.org/x/term` — reads the API token from a terminal without echoing it.
 
 **Daemon**
-- `golang.org/x/sys/unix` — only for reading a Unix socket peer's uid, which the standard library cannot do on macOS.
+- `golang.org/x/sys/unix` — for reading a Unix socket peer's uid, which the standard library cannot do on macOS, and for making a holder a child subreaper on Linux.
 
 **Explicitly rejected:** any ORM (GORM/ent), any cgo, any web framework. Go composes libraries; it does not need a Phoenix-style framework here.
 
@@ -141,6 +141,12 @@ tend/
 │   ├── daemon/                 # I/O EDGE — the node daemon: lock + socket, hello and daemon.*, events, streams, saved requests (`daemon.go` server, `conn.go` one client's queues, `requests.go` actions and recovery)
 │   ├── runhost/                  # the daemon's workflow side: `control.go` (the rules behind run.* and approval.*, all database writes), `host.go` (drives live runs with runner; crash recovery), `api.go` (actions, handlers, run.log)
 │   ├── unit/                     # I/O EDGE — the only package that runs systemd-run/systemctl: a process in a scope of its own (stdlib only)
+│   ├── holder/                    # I/O EDGE — the process that keeps one agent alive without the daemon (tend task #331, §8 "Holders")
+│   │   ├── proto.go               #   the log's records, the socket protocol and its version, a holder directory's files
+│   │   ├── hold.go                #   Run: `tend hold <dir>` — the agent's pipes, the one append-only log, the socket, the teardown
+│   │   ├── client.go              #   Holder.Attach / Conn.Next / Conn.Send — the daemon's end; reads the file once the holder is gone
+│   │   ├── manager.go             #   Manager: Start, Lookup, Find, Recover; Holder.Stop / Remove
+│   │   └── proc.go                #   the process table (/proc, else ps); subreaper_linux.go
 │   ├── daemonclient/           # I/O EDGE — the one daemon client for TUI and CLI: autostart, restart of an older daemon, reconnect (`client.go`, `events.go`, `stream.go`, `version.go`)
 │   ├── settings/              # DOMAIN — the registry of user-facing preferences stored in the settings table: zero I/O, stdlib only (`settings.go`: Entry/Kind/Section, Entries/Lookup, Validate)
 │   ├── store/                 # PERSISTENCE — the ONLY place SQL lives.
@@ -248,6 +254,7 @@ cli ──┬──→ store ──→ task, workflow ──→ (nothing)
       ├──→ runner ──→ agent, workflow, telemetry, task   (its own Store interface; the one package that *runs* claude/tmux commands)
       ├──→ agent   (process control: claude/tmux, hook parsing, session-id/mcp-config generation)
       ├──→ runhost ──→ runner, daemon, unit (wired in main; its own Store interfaces)
+      ├──→ holder ──→ unit, wire   (`tend hold`; the daemon's side is wired in main. Never opens the database)
       ├──→ daemonclient ──→ wire ──→ api   (starts and talks to the daemon; `tend daemon` itself is served by daemon, wired in main)
       ├──→ api     (the daemon API's types and schema; depends on nothing)
       ├──→ request (the saved-request record, shared by store and daemon; depends on nothing)
@@ -538,6 +545,7 @@ Schema in `internal/store/migrations`, queries in `internal/store/queries`, gene
 | `tend workflow run <run-id>` | Hidden. The runner the releases before the daemon hosted in tmux, one per run. Nothing starts it now; `--takeover` re-enters a run a dead runner left. |
 | `tend mcp --task-id <id> [--step-run-id <id>]` | Hidden. Runs tend's MCP server over stdio, bound to one task — spawned by a launched `claude` session, never by the user directly. Task tools: `get_current_task`, `get_task`, `list_subtasks`, `create_task`, `create_subtask`, `set_task_title`, `update_task_body`, `append_task_body`, `set_task_state`, `set_task_project`, `move_task`, `set_task_tags`, `set_task_priority`, `set_task_due`, `get_current_project`, `list_projects`. `--step-run-id` (set by the workflow runner) adds the step tools `get_workflow_step`, `finish_step` and `notify` for that step run. Workflow authoring tools, available to every session regardless of flags: `list_workflows`, `get_workflow`, `create_workflow`, `update_workflow`, `add_workflow_step`, `update_workflow_step`, `set_step_prompt`, `reorder_workflow_steps`, `delete_workflow_step`, `add_workflow_edge`, `delete_workflow_edge` (no `delete_workflow` — that stays in the TUI). Schedule authoring tools, also for every session: `list_schedules`, `create_schedule`, `update_schedule` (name, cron, cwd, `enabled`), `delete_schedule` (no run-now tool — firing a run is the user's call, from the CLI or TUI). Run inspection tools, also available to every session (tend task #327): `list_workflow_runs`, `get_workflow_run`, `get_step_run_usage`. Branch-link tools, also for every session (tend task #793): `link_branch(branch, repo_path?, task_id?)` (`repo_path` defaults to the server's cwd, which is claude's), `unlink_branch`, `list_task_branches`; each returns the task's full link list. |
 | `tend agent-hook <event>` | Hidden. Records a Claude Code hook event (session status) against its session — spawned by Claude Code itself via injected `--settings`. |
+| `tend hold <dir>` | Hidden. A holder (§8, "Holders"): runs the one agent `<dir>/spec.json` describes. Started by the daemon; opens no database. |
 | `tend daemon` | Hidden. Serves this database's daemon in the foreground until `daemon.stop` or SIGINT/SIGTERM (`internal/daemon`). Clients start it themselves (§8, "The daemon"). `tend daemon status` / `stop` never start one; `restart` replaces the running one, or starts one, from this program. |
 | `tend version` | Print the version |
 
@@ -633,6 +641,19 @@ A schedule (`workflow.Schedule`, §5) is a timer on a workflow run, not a new ki
   - **After a crash,** the next daemon settles each pending row, oldest first, before it carries out any new change: `Happened` saves the result, `DidNotHappen` calls `Do` then, and anything else (no such action included) saves `outcome_unknown`, ending in the action's `Hint`, and never tries again. A daemon told to stop mid-`Do` leaves the row pending rather than recording a failure. A client that leaves does not cancel its change.
   - `daemon.stop` and `daemon.restart` are saved too, so a repeat sent to the successor does not stop it. Finished rows are deleted after 30 days. A client keeps one `daemonclient.NewRequestID()` across resends.
 - **Streams.** A handler calls `Call.OpenStream(path, offset, done)`; the writer follows the file until `done` reports true. `run.log` follows a step's log this way.
+
+### Holders
+
+A holder (`internal/holder`, `tend hold <dir>`; tend tasks #322, #331) keeps one agent alive while the daemon is stopped, killed or replaced. It owns the agent's stdin and stdout and does not understand ACP. Sessions over ACP (#332) are its consumer; until then nothing starts one, and the daemon only looks for them at start.
+
+- **The log is the protocol.** Every line crossing either pipe is one record in one append-only log: `< line` from the agent, `> key line` from a daemon, `! {json}` once, last, saying why the session ended (`exited`, `stopped`, `disk_full`, `log_error`, `start_failed`). A daemon attaches at the offset it has applied and saves each `Record.Next` in the same transaction as what it learned. A key already logged is ignored, so resending is safe; seeing the line come back is the receipt. A line is logged before the agent gets it. The newest connection wins; half a line is dropped. A holder that has gone is read from its file, and a log with no end record ends `holder_died`.
+- **Where.** `<db>.holders/<hash of device id and request_id>/` (0700, files 0600): `spec.json`, `pid.json` (pids with start times), `lock` (held for the holder's life: how one is known to live), `log`, `stderr` (the agent's, the last 1MB at most), `holder.log`, `reserve`. The socket is beside the daemon's (`h-<hash>.sock`, 0600, peer uid checked). The environment is never written to disk. A directory runs at most once: the log is created exclusively.
+- **Starting.** `Manager.Start` resolves the agent to an absolute path and spawns `tend hold` with `Setsid`, in a scope `tend-hold-<db>-<hash>.scope` where there is systemd. Without it, on anything but macOS, the daemon's log gets a warning. It is idempotent per request.
+- **Was it created?** `Manager.Lookup` answers `Created`, `NotCreated` or `Unknown`, for a `daemon.Action`'s `Check`. `NotCreated` removes a directory that never got a log, under its lock, so a late holder cannot run.
+- **Finding them again.** The daemon calls `Manager.Recover` when it opens the database: it removes what never started and returns every holder with a log, then stops in the background what a killed holder left running (the daemon must not be slow to listen). Ended ones are returned too, to be read to the end.
+- **Ending.** When the agent exits, is stopped or cannot be recorded, the holder kills everything it started (it is a child subreaper on Linux, since agents run commands in sessions of their own). A full disk cuts the half-written record off, gives up the reserve to write the reason, and sends it to a connected daemon even if it cannot be written. Cost does not grow with the log: nothing reads it whole, and it is never trimmed (#322 decision 7).
+- **Deleting.** `Holder.Remove` stops the holder and deletes its directory and socket. Call it once the session has ended and its transcript is saved.
+- **Versions.** `holder.ProtocolVersion` is sent by both ends of a connection and written in the files. Changes may only add (fields a reader ignores, record kinds it skips), and a holder serves every older daemon. `compat_test.go` and `testdata/v1` freeze protocol 1: never edit them.
 
 ## 9. Jira integration
 

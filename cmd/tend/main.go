@@ -11,6 +11,7 @@ import (
 
 	"github.com/jwstover/tend/internal/cli"
 	"github.com/jwstover/tend/internal/daemon"
+	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/mcpserver"
 	"github.com/jwstover/tend/internal/runhost"
 	"github.com/jwstover/tend/internal/runner"
@@ -70,6 +71,13 @@ func main() {
 				}
 				steps.DBPath = dbPath
 				host.Attach(s)
+				// Agents outlive the daemon in holders (tend task #331).
+				// Nothing here can stop the daemon from serving.
+				if m, err := holder.NewManager(dbPath, slog.Default()); err != nil {
+					slog.Error("looking for holders", "err", err)
+				} else if _, err := m.Recover(ctx); err != nil {
+					slog.Error("looking for holders", "err", err)
+				}
 				return daemon.Database{
 					Changes: w, Requests: s,
 					Close: func() error { return errors.Join(w.Close(), s.Close()) },
