@@ -16,7 +16,9 @@ import (
 // runStore is what the fake daemon writes through; the fake and the real
 // store both have it.
 type runStore interface {
-	runner.RetryStore
+	runner.RestartStore
+	GetRun(ctx context.Context, id int64) (workflow.Run, error)
+	RetryRun(ctx context.Context, id int64) error
 	CreateRun(ctx context.Context, workflowID, taskID int64, cwd string) (workflow.Run, error)
 	SetRunState(ctx context.Context, id int64, st workflow.RunState) error
 	FinishStepRun(ctx context.Context, id int64, outcome, deliverable string) error
