@@ -559,8 +559,17 @@ func (q *Queries) ListOpenSessionPermissions(ctx context.Context, sessionID inte
 	return items, nil
 }
 
+const markSessionPrompted = `-- name: MarkSessionPrompted :exec
+UPDATE agent_sessions SET prompted = 1, last_active_at = datetime('now') WHERE id = ?
+`
+
+func (q *Queries) MarkSessionPrompted(ctx context.Context, id int64) error {
+	_, err := q.db.ExecContext(ctx, markSessionPrompted, id)
+	return err
+}
+
 const markSessionTurn = `-- name: MarkSessionTurn :exec
-UPDATE agent_sessions SET prompted = 1, unrecapped = unrecapped + 1, last_active_at = datetime('now') WHERE id = ?
+UPDATE agent_sessions SET unrecapped = unrecapped + 1, last_active_at = datetime('now') WHERE id = ?
 `
 
 func (q *Queries) MarkSessionTurn(ctx context.Context, id int64) error {
@@ -593,6 +602,20 @@ func (q *Queries) ReleaseSession(ctx context.Context, arg ReleaseSessionParams) 
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const setAgentSessionError = `-- name: SetAgentSessionError :exec
+UPDATE agent_sessions SET error = ? WHERE id = ?
+`
+
+type SetAgentSessionErrorParams struct {
+	Error string
+	ID    int64
+}
+
+func (q *Queries) SetAgentSessionError(ctx context.Context, arg SetAgentSessionErrorParams) error {
+	_, err := q.db.ExecContext(ctx, setAgentSessionError, arg.Error, arg.ID)
+	return err
 }
 
 const setAgentSessionExternalID = `-- name: SetAgentSessionExternalID :exec

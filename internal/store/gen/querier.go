@@ -236,6 +236,7 @@ type Querier interface {
 	// Columns are enumerated rather than written as w.* so this query
 	// survives a non-ASCII comment slipping in.
 	ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
+	MarkSessionPrompted(ctx context.Context, id int64) error
 	MarkSessionTurn(ctx context.Context, id int64) error
 	PruneRequests(ctx context.Context, finishedAt sql.NullString) (int64, error)
 	// Back to pending for the daemon to pick up (run.resume, run.retry). error
@@ -264,6 +265,7 @@ type Querier interface {
 	// of the three fields. instr, not LIKE, so a typed % or _ is literal.
 	// Title hits sort first, then newest.
 	SearchTasks(ctx context.Context, arg SearchTasksParams) ([]Task, error)
+	SetAgentSessionError(ctx context.Context, arg SetAgentSessionErrorParams) error
 	SetAgentSessionExternalID(ctx context.Context, arg SetAgentSessionExternalIDParams) error
 	SetAgentSessionOptions(ctx context.Context, arg SetAgentSessionOptionsParams) (int64, error)
 	SetAgentSessionStatus(ctx context.Context, arg SetAgentSessionStatusParams) (int64, error)

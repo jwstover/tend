@@ -50,14 +50,20 @@ WHERE id = sqlc.arg(id) AND status != sqlc.arg(status);
 UPDATE agent_sessions SET model = sqlc.arg(model), mode = sqlc.arg(mode)
 WHERE id = sqlc.arg(id) AND (model != sqlc.arg(model) OR mode != sqlc.arg(mode));
 
+-- name: SetAgentSessionError :exec
+UPDATE agent_sessions SET error = ? WHERE id = ?;
+
 -- name: SetAgentSessionExternalID :exec
 UPDATE agent_sessions SET external_id = ? WHERE id = ?;
 
 -- name: SetSessionLogOffset :execrows
 UPDATE agent_sessions SET log_offset = ? WHERE id = ? AND holder = ?;
 
+-- name: MarkSessionPrompted :exec
+UPDATE agent_sessions SET prompted = 1, last_active_at = datetime('now') WHERE id = ?;
+
 -- name: MarkSessionTurn :exec
-UPDATE agent_sessions SET prompted = 1, unrecapped = unrecapped + 1, last_active_at = datetime('now') WHERE id = ?;
+UPDATE agent_sessions SET unrecapped = unrecapped + 1, last_active_at = datetime('now') WHERE id = ?;
 
 -- name: ClearSessionUnrecapped :exec
 UPDATE agent_sessions SET unrecapped = 0 WHERE id = ?;

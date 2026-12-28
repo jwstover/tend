@@ -7,6 +7,8 @@ type SessionUpdate struct {
 	// Offset is the log offset after the record.
 	Offset int64
 	Status SessionStatus
+	// Error replaces why the session last failed; nil leaves it.
+	Error *string
 	// Model and Mode are what the agent confirmed.
 	Model, Mode string
 	// ExternalID replaces the agent's id for the session.

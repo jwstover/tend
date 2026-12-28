@@ -167,6 +167,11 @@ func (s *Store) ApplySessionUpdate(ctx context.Context, id int64, holder string,
 		if err != nil {
 			return err
 		}
+		if u.Error != nil {
+			if err := q.SetAgentSessionError(ctx, gen.SetAgentSessionErrorParams{Error: *u.Error, ID: id}); err != nil {
+				return err
+			}
+		}
 		if u.ExternalID != "" {
 			if err := q.SetAgentSessionExternalID(ctx, gen.SetAgentSessionExternalIDParams{ExternalID: u.ExternalID, ID: id}); err != nil {
 				return err
@@ -186,6 +191,11 @@ func (s *Store) ApplySessionUpdate(ctx context.Context, id int64, holder string,
 		}
 		if u.Prompt != 0 {
 			if _, err := q.SetSessionPromptState(ctx, gen.SetSessionPromptStateParams{State: string(u.PromptState), ID: u.Prompt}); err != nil {
+				return err
+			}
+		}
+		if u.PromptState == task.PromptTaken {
+			if err := q.MarkSessionPrompted(ctx, id); err != nil {
 				return err
 			}
 		}
