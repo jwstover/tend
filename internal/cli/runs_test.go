@@ -32,6 +32,8 @@ type fakeRuns struct {
 	// err, when set, is every call's answer, as an unreachable daemon.
 	err   error
 	calls []fakeCall
+	// beaten, when set, is another client answering just before Decide.
+	beaten func()
 }
 
 // logStore is what following a log reads.
@@ -123,6 +125,10 @@ func (f *fakeRuns) Retry(ctx context.Context, id int64, fresh bool) error {
 func (f *fakeRuns) Decide(ctx context.Context, id int64, outcome, message string) error {
 	if err := f.note("decide", id, false); err != nil {
 		return err
+	}
+	if f.beaten != nil {
+		f.beaten()
+		return errors.New("no gate waiting to be decided")
 	}
 	run, err := f.s.GetRun(ctx, id)
 	if err != nil {

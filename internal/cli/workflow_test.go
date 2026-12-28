@@ -1065,3 +1065,42 @@ func TestWorkflowRunIDMustBePositive(t *testing.T) {
 		}
 	}
 }
+
+// Whoever answers a gate second is told what the answer was, whether the
+// run has already moved on or the other answer lands while this one is on
+// its way.
+func TestWorkflowSecondAnswerIsToldTheFirst(t *testing.T) {
+	setup := func(t *testing.T) (*fakeWorkflowStore, *fakeRuns) {
+		s := newFakeWorkflowStore()
+		daemon := stubDaemon(t, s)
+		wf := s.addWorkflow("ship", "plan", "check")
+		s.setKind(2, workflow.StepGate)
+		tk := s.addTask("t")
+		s.addRun(wf.ID, tk.ID, workflow.RunWaitingReview, 1, 2)
+		return s, daemon
+	}
+	gate := func(s *fakeWorkflowStore) int64 { return *s.runs[0].CurrentStepRunID }
+
+	t.Run("run has moved on", func(t *testing.T) {
+		s, _ := setup(t)
+		if err := s.FinishStepRun(context.Background(), gate(s), "reject", ""); err != nil {
+			t.Fatal(err)
+		}
+		s.runs[0].State = workflow.RunRunning
+		_, err := runWorkflow(t, s, "approve", "1")
+		if err == nil || !strings.Contains(err.Error(), "check was already decided: reject") {
+			t.Errorf("err = %v, want the first answer", err)
+		}
+	})
+
+	t.Run("answered in between", func(t *testing.T) {
+		s, daemon := setup(t)
+		daemon.beaten = func() {
+			_ = s.FinishStepRun(context.Background(), gate(s), "reject", "")
+		}
+		_, err := runWorkflow(t, s, "approve", "1")
+		if err == nil || !strings.Contains(err.Error(), "check already decided: reject") {
+			t.Errorf("err = %v, want the first answer", err)
+		}
+	})
+}

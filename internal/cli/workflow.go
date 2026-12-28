@@ -585,13 +585,17 @@ func newWorkflowDecideCmd(open openWorkflowStore, dbPath func() string) *cobra.C
 // against the opened store, then one line naming the gate and outcome.
 func settleGate(cmd *cobra.Command, open openWorkflowStore, dbPath string, runID int64, outcome, feedback string) error {
 	return withWorkflowStore(cmd, open, func(ctx context.Context, s WorkflowStore) error {
-		name, err := checkGate(ctx, s, runID, outcome)
+		name, stepRunID, err := checkGate(ctx, s, runID, outcome)
 		if err != nil {
 			return err
 		}
 		if err := withRuns(dbPath, func(runs RunControl) error {
 			return runs.Decide(ctx, runID, outcome, feedback)
 		}); err != nil {
+			// Someone else may have answered since checkGate looked.
+			if sr, serr := s.GetStepRun(ctx, stepRunID); serr == nil && sr.Finished() {
+				return fmt.Errorf("run %d: %s already decided: %s", runID, name, sr.Outcome)
+			}
 			return err
 		}
 		msg := fmt.Sprintf("run %d: %s %s", runID, name, outcome)
@@ -603,39 +607,39 @@ func settleGate(cmd *cobra.Command, open openWorkflowStore, dbPath string, runID
 	})
 }
 
-// checkGate returns the name of the gate runID is waiting at, refusing,
+// checkGate returns the name and step run of the gate runID is waiting at, refusing,
 // saying which: a run that has ended or is not waiting for review, a
 // current step that is not a gate, a gate already decided, or an outcome
 // the gate's edges do not route. The daemon has the last word, should the
 // answer change in between.
-func checkGate(ctx context.Context, s WorkflowStore, runID int64, outcome string) (string, error) {
+func checkGate(ctx context.Context, s WorkflowStore, runID int64, outcome string) (string, int64, error) {
 	run, err := s.GetRun(ctx, runID)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if run.State.Terminal() {
-		return "", fmt.Errorf("run %d has already %s", runID, run.State)
+		return "", 0, fmt.Errorf("run %d has already %s%s", runID, run.State, lastAnswer(ctx, s, runID))
 	}
 	if run.State != workflow.RunWaitingReview || run.CurrentStepRunID == nil {
-		return "", fmt.Errorf("run %d is %s, not waiting for review", runID, run.State)
+		return "", 0, fmt.Errorf("run %d is %s, not waiting for review%s", runID, run.State, lastAnswer(ctx, s, runID))
 	}
 	sr, err := s.GetStepRun(ctx, *run.CurrentStepRunID)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	st, err := s.GetStep(ctx, sr.StepID)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if st.Kind != workflow.StepGate {
-		return "", fmt.Errorf("run %d: the current step %s is not a gate", runID, st.Name)
+		return "", 0, fmt.Errorf("run %d: the current step %s is not a gate", runID, st.Name)
 	}
 	if sr.Finished() {
-		return "", fmt.Errorf("run %d: %s already decided: %s", runID, st.Name, sr.Outcome)
+		return "", 0, fmt.Errorf("run %d: %s already decided: %s", runID, st.Name, sr.Outcome)
 	}
 	edges, err := s.OutgoingEdges(ctx, st.ID)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if len(edges) > 0 {
 		outcomes := make([]string, 0, len(edges))
@@ -643,11 +647,29 @@ func checkGate(ctx context.Context, s WorkflowStore, runID int64, outcome string
 			outcomes = append(outcomes, e.Outcome)
 		}
 		if !slices.Contains(outcomes, outcome) {
-			return "", fmt.Errorf("run %d: %s routes %s, not %s", runID, st.Name,
+			return "", 0, fmt.Errorf("run %d: %s routes %s, not %s", runID, st.Name,
 				strings.Join(outcomes, ", "), outcome)
 		}
 	}
-	return st.Name, nil
+	return st.Name, sr.ID, nil
+}
+
+// lastAnswer tells whoever comes too late what the run's latest gate was
+// answered with, as "; check was already decided: approve", or "".
+func lastAnswer(ctx context.Context, s WorkflowStore, runID int64) string {
+	stepRuns, err := s.ListStepRunsForRun(ctx, runID)
+	if err != nil {
+		return ""
+	}
+	for _, sr := range slices.Backward(stepRuns) {
+		if !sr.Finished() {
+			continue
+		}
+		if st, err := s.GetStep(ctx, sr.StepID); err == nil && st.Kind == workflow.StepGate {
+			return fmt.Sprintf("; %s was already decided: %s", st.Name, sr.Outcome)
+		}
+	}
+	return ""
 }
 
 // --- pause / cancel -------------------------------------------------------
