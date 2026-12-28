@@ -307,3 +307,12 @@ WHERE id = ?;
 UPDATE workflow_step_runs
 SET session_external_id = ?
 WHERE id = ?;
+
+-- name: QueueRun :execrows
+-- Back to pending for the daemon to pick up (run.resume, run.retry). error
+-- is kept, unlike every other move: it is how the runner that claims a
+-- retried run knows why it failed. tmux_session is cleared, since the run
+-- is the daemon's from here on.
+UPDATE workflow_runs
+SET state = 'pending', tmux_session = ''
+WHERE id = ? AND state IN ('pending', 'paused', 'running', 'waiting_review');

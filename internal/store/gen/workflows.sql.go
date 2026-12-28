@@ -807,6 +807,24 @@ func (q *Queries) ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
 	return items, nil
 }
 
+const queueRun = `-- name: QueueRun :execrows
+UPDATE workflow_runs
+SET state = 'pending', tmux_session = ''
+WHERE id = ? AND state IN ('pending', 'paused', 'running', 'waiting_review')
+`
+
+// Back to pending for the daemon to pick up (run.resume, run.retry). error
+// is kept, unlike every other move: it is how the runner that claims a
+// retried run knows why it failed. tmux_session is cleared, since the run
+// is the daemon's from here on.
+func (q *Queries) QueueRun(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, queueRun, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const renameWorkflow = `-- name: RenameWorkflow :exec
 UPDATE workflows
 SET name       = ?,
