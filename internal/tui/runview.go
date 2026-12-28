@@ -18,7 +18,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jwstover/tend/internal/agent"
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -37,12 +36,11 @@ import (
 //     on the right, tail-following while it runs. `v` opens it on the
 //     task's latest run; h/l move between the three panes.
 //
-// Controls write exactly what the CLI would: SetRunState for pause and
-// cancel (the runner polls for both), FinishStepRun for a gate decision
-// (the same call finish_step makes), runner.Resume for a paused run and
-// runner.Retry for a failed one (the retry picker below chooses whether
-// the failed step's session continues or starts over). `t` hands the
-// current step's session to the user (takeover.go). Nothing
+// Controls send exactly what the CLI would: run.pause, run.cancel,
+// run.resume, run.retry (the retry picker below chooses whether the failed
+// step's session continues or starts over) and approval.answer. A live
+// step's log is streamed by run.log.
+// `t` hands the current step's session to the user (takeover.go). Nothing
 // here polls on its own timer: the session poller's tick (pollRuns in
 // sessions.go) reports run and log changes and the view reloads on it.
 
@@ -83,16 +81,10 @@ var runnerAlive = func(run workflow.Run) bool {
 	return agent.HasSession(agent.RunnerSessionName(run.ID), confPath)
 }
 
-// resumeRunner is runner.Resume behind a seam, for the same reason
-// launchRunner is one: `p` on a paused run starts a tmux session in
-// production and must not in tests.
-var resumeRunner = func(ctx context.Context, s runner.LaunchStore, runID int64, dbPath string) (string, error) {
-	return runner.Resume(ctx, s, runID, dbPath)
-}
-
-// retryRunner is runner.Retry behind a seam, like resumeRunner.
-var retryRunner = func(ctx context.Context, s runner.RetryStore, runID int64, dbPath string, fresh bool) (string, error) {
-	return runner.Retry(ctx, s, runID, dbPath, fresh)
+// runnerGone reports a run left by a tmux runner that is no longer there.
+// A run the daemon drives has no tmux session and is never "gone".
+func runnerGone(run workflow.Run) bool {
+	return run.TmuxSession != "" && !runnerAlive(run)
 }
 
 // summarizeRuns builds the summaries for a task's runs. Every lookup past
@@ -117,7 +109,7 @@ func (a app) summarizeRuns(ctx context.Context, runs []workflow.Run) []runSummar
 			}
 		}
 		if run.State == workflow.RunRunning || run.State == workflow.RunWaitingReview {
-			s.runnerGone = !runnerAlive(run)
+			s.runnerGone = runnerGone(run)
 		}
 		out = append(out, s)
 	}
@@ -304,6 +296,7 @@ type runLog struct {
 	offset    int64
 	rendered  []string
 	raw       []string
+	follow    *logFollow // the run.log stream of a live step, nil for none
 }
 
 // current is the run's current step run, per current_step_run_id.
@@ -355,6 +348,7 @@ func (a *app) switchRun(run workflow.Run) tea.Cmd {
 	a.rv.runID, a.rv.run, a.rv.workflow = run.ID, run, ""
 	a.rv.stepRuns, a.rv.cursor, a.rv.follow = nil, 0, true
 	a.rv.runnerGone = false
+	a.rv.log.follow.close()
 	a.rv.log = runLog{}
 	a.rv.dp.Reset(run.TaskID)
 	a.renderRunLog()
@@ -451,7 +445,7 @@ func (a app) loadRunView(runID int64) tea.Cmd {
 			}
 		}
 		if run.State == workflow.RunRunning || run.State == workflow.RunWaitingReview {
-			msg.runnerGone = !runnerAlive(run)
+			msg.runnerGone = runnerGone(run)
 		}
 		return msg
 	}
@@ -489,11 +483,13 @@ func (a *app) applyRunView(msg runViewLoadedMsg) tea.Cmd {
 func (a *app) loadSelectedLog() tea.Cmd {
 	sr, ok := a.rv.selected()
 	if !ok {
+		a.rv.log.follow.close()
 		a.rv.log = runLog{}
 		a.renderRunLog()
 		return nil
 	}
 	if sr.ID != a.rv.log.stepRunID || sr.LogPath != a.rv.log.path {
+		a.rv.log.follow.close()
 		a.rv.log = runLog{stepRunID: sr.ID, path: sr.LogPath}
 		a.renderRunLog()
 	}
@@ -504,7 +500,36 @@ func (a *app) loadSelectedLog() tea.Cmd {
 		a.renderRunLog()
 		return nil
 	}
+	// A live step's log is streamed by the daemon as it is written; anything
+	// else is read from the file.
+	if a.rv.log.follow != nil {
+		return nil
+	}
+	if !sr.Finished() && !a.rv.run.State.Terminal() {
+		a.rv.log.follow = a.startLogFollow(sr.RunID, sr.ID, sr.LogPath, a.rv.log.offset)
+		return a.rv.log.follow.next()
+	}
 	return loadRunLog(sr.ID, sr.LogPath, a.rv.log.offset)
+}
+
+// applyFollowedLog folds in the next piece of a stream and asks for the one
+// after. A stream no longer wanted -- the view was left, or the selection
+// moved -- is closed; one that ended is opened again by the next load.
+func (a *app) applyFollowedLog(msg runLogLoadedMsg) tea.Cmd {
+	if a.mode != modeRun || msg.follow != a.rv.log.follow {
+		msg.follow.close()
+		if msg.follow == a.rv.log.follow {
+			a.rv.log.follow = nil
+		}
+		return nil
+	}
+	a.applyRunLog(msg)
+	if msg.done {
+		msg.follow.close()
+		a.rv.log.follow = nil
+		return nil
+	}
+	return msg.follow.next()
 }
 
 // loadRunLog reads the log at path from offset to its end and renders the
@@ -903,32 +928,31 @@ func (a app) handleRunLogKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 // --- controls -------------------------------------------------------------
 
-// cancelRun writes cancelled; the runner kills the step on its next poll.
+// cancelRun cancels the run; the daemon kills its step.
 func (a app) cancelRun() tea.Cmd {
 	runID := a.rv.runID
 	return a.mutate(flash{kind: flashDone, text: fmt.Sprintf("run %d cancelled", runID)}, func() error {
-		return a.store.SetRunState(a.ctx, runID, workflow.RunCancelled)
+		return a.runs.Cancel(a.ctx, runID)
 	})
 }
 
-// pauseOrResumeRun pauses a live run (the runner stops the step, leaving
-// its session resumable), resumes a paused one by starting a fresh
-// runner, the way `tend workflow resume` does, or retries a failed one
+// pauseOrResumeRun pauses a live run (the daemon stops the step, leaving
+// its session resumable), resumes a paused one, the way `tend workflow
+// resume` does, or retries a failed one
 // (retryFailedRun).
 func (a *app) pauseOrResumeRun() tea.Cmd {
 	run := a.rv.run
 	switch run.State {
 	case workflow.RunRunning, workflow.RunWaitingReview:
 		return a.mutate(flash{kind: flashEdit, text: fmt.Sprintf("run %d paused", run.ID)}, func() error {
-			return a.store.SetRunState(a.ctx, run.ID, workflow.RunPaused)
+			return a.runs.Pause(a.ctx, run.ID)
 		})
 	case workflow.RunPaused:
 		return func() tea.Msg {
-			name, err := resumeRunner(a.ctx, a.store, run.ID, a.dbPath)
-			if err != nil {
+			if err := a.runs.Resume(a.ctx, run.ID, false); err != nil {
 				return errMsg{err}
 			}
-			return refreshMsg{status: flash{kind: flashAdd, text: fmt.Sprintf("run %d resumed (%s)", run.ID, name)}}
+			return refreshMsg{status: flash{kind: flashAdd, text: fmt.Sprintf("run %d resumed", run.ID)}}
 		}
 	case workflow.RunFailed:
 		return a.retryFailedRun()
@@ -957,17 +981,15 @@ func (a *app) retryFailedRun() tea.Cmd {
 	return nil
 }
 
-// retryRunCmd re-enters the failed run through runner.Retry, the `tend
-// workflow retry` path, which refuses a run that has not failed or whose
-// runner is somehow still alive. fresh asks for the step to start over;
+// retryRunCmd re-enters the failed run, as `tend workflow retry` does; the
+// daemon refuses a run that has not failed. fresh asks for the step to start over;
 // what, when set, prefixes the flash.
 func (a app) retryRunCmd(runID int64, fresh bool, what string) tea.Cmd {
 	return func() tea.Msg {
-		name, err := retryRunner(a.ctx, a.store, runID, a.dbPath, fresh)
-		if err != nil {
+		if err := a.runs.Retry(a.ctx, runID, fresh); err != nil {
 			return errMsg{err}
 		}
-		text := fmt.Sprintf("run %d retried (%s)", runID, name)
+		text := fmt.Sprintf("run %d retried", runID)
 		if what != "" {
 			text = what + " · " + text
 		}
@@ -993,7 +1015,7 @@ type retryChoice struct {
 	act         func(a *app) tea.Cmd
 }
 
-// choices is the picker's rows: the two ways runner.Retry can re-enter the
+// choices is the picker's rows: the two ways a retry can re-enter the
 // step. Every row closes the picker as it acts.
 func (p retryPicker) choices() []retryChoice {
 	run, name := p.run, p.stepName
@@ -1166,9 +1188,9 @@ func (a *app) applyGateOutcome(cur workflow.StepRun, outcome string, withMessage
 	return a.finishGate(cur.ID, name, outcome, "")
 }
 
-// finishGate is the write every gate decision ends in: the same one-shot
-// FinishStepRun the finish_step tool makes. The runner polls the row and
-// routes on the outcome.
+// finishGate is where every gate decision ends: approval.answer, as `tend
+// workflow decide` sends. The first answer wins, and a later one is told
+// what it was.
 func (a app) finishGate(stepRunID int64, name, outcome, feedback string) tea.Cmd {
 	text := fmt.Sprintf("%s: %s", name, outcome)
 	switch {
@@ -1178,7 +1200,26 @@ func (a app) finishGate(stepRunID int64, name, outcome, feedback string) tea.Cmd
 		text += " with a message"
 	}
 	return a.mutate(flash{kind: flashDone, text: text}, func() error {
-		return a.store.FinishStepRun(a.ctx, stepRunID, outcome, feedback)
+		decided := func() error {
+			if sr, err := a.store.GetStepRun(a.ctx, stepRunID); err == nil && sr.Finished() {
+				return fmt.Errorf("%s already decided: %s", name, sr.Outcome)
+			}
+			return nil
+		}
+		if err := decided(); err != nil {
+			return err
+		}
+		sr, err := a.store.GetStepRun(a.ctx, stepRunID)
+		if err != nil {
+			return err
+		}
+		if err := a.runs.Decide(a.ctx, sr.RunID, outcome, feedback); err != nil {
+			if was := decided(); was != nil {
+				return was
+			}
+			return err
+		}
+		return nil
 	})
 }
 

@@ -14,11 +14,6 @@ type Querier interface {
 	// rather than a constraint error: SetDependencies re-adds the survivors.
 	AddDependency(ctx context.Context, arg AddDependencyParams) error
 	AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams) error
-	// Token counts accumulate rather than replace: a result event reports one
-	// claude process's usage, and a step run that was resumed, nudged or
-	// retried ran several against the same row. Adding is what keeps the row
-	// agreeing with usage.ParseStepLog's tally of the same log.
-	AddStepRunUsage(ctx context.Context, arg AddStepRunUsageParams) error
 	AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams) (int64, error)
 	// Appends text as a new paragraph: an empty body just becomes the text,
 	// otherwise trailing whitespace is trimmed and a blank line separates the
@@ -99,13 +94,16 @@ type Querier interface {
 	// so a run can never read as failed for no reason. Same terminal-is-final
 	// WHERE as SetRunState; the caller turns zero rows into ErrRunEnded.
 	FailRun(ctx context.Context, arg FailRunParams) (int64, error)
+	FinishRequest(ctx context.Context, arg FinishRequestParams) (int64, error)
 	// One-shot handoff: only an unfinished step run takes an outcome, so a
 	// second finish_step call affects zero rows and the first outcome stands.
 	FinishStepRun(ctx context.Context, arg FinishStepRunParams) (int64, error)
+	GetApproval(ctx context.Context, id int64) (Approval, error)
 	GetLastFinishedStepDeliverable(ctx context.Context, runID int64) (string, error)
 	GetPreviousScheduledRun(ctx context.Context, arg GetPreviousScheduledRunParams) (WorkflowRun, error)
 	GetProject(ctx context.Context, id int64) (Project, error)
 	GetProjectByName(ctx context.Context, name string) (Project, error)
+	GetRequest(ctx context.Context, arg GetRequestParams) (ApiRequest, error)
 	GetRun(ctx context.Context, id int64) (WorkflowRun, error)
 	GetRunScheduleID(ctx context.Context, id int64) (sql.NullInt64, error)
 	GetSchedule(ctx context.Context, id int64) (Schedule, error)
@@ -119,6 +117,7 @@ type Querier interface {
 	GetTaskBranch(ctx context.Context, arg GetTaskBranchParams) (TaskBranch, error)
 	GetWorkflow(ctx context.Context, id int64) (Workflow, error)
 	GetWorkflowByName(ctx context.Context, name string) (Workflow, error)
+	InsertRequest(ctx context.Context, arg InsertRequestParams) (int64, error)
 	// OR IGNORE so linking a branch that is already linked is a no-op; the
 	// store reads the row back either way.
 	LinkBranch(ctx context.Context, arg LinkBranchParams) error
@@ -162,6 +161,9 @@ type Querier interface {
 	// non-null when the note is freestanding or its task was deleted.
 	ListLogEntriesBetween(ctx context.Context, arg ListLogEntriesBetweenParams) ([]ListLogEntriesBetweenRow, error)
 	ListLogEntriesForTask(ctx context.Context, taskID sql.NullInt64) ([]LogEntry, error)
+	// Open means answerable: its run is parked at that very gate. run_id 0
+	// lists every run's.
+	ListOpenApprovals(ctx context.Context, runID int64) ([]Approval, error)
 	// Every task not yet closed (done or canceled), in every project and at any depth: the
 	// candidate list for the TUI's dependency picker. A closed task cannot
 	// usefully block anything, so it is left out; someday and snoozed tasks
@@ -175,6 +177,7 @@ type Querier interface {
 	// renders as rows, so the number beside a project is what selecting it
 	// produces, not a larger figure that counts sub-tasks the list hides.
 	ListProjects(ctx context.Context) ([]ListProjectsRow, error)
+	ListRuns(ctx context.Context) ([]WorkflowRun, error)
 	ListRunsForTask(ctx context.Context, taskID int64) ([]WorkflowRun, error)
 	ListSchedules(ctx context.Context) ([]Schedule, error)
 	// Ordered oldest-first so a caller building a per-task map ends up with
@@ -200,12 +203,19 @@ type Querier interface {
 	ListTagsForTask(ctx context.Context, taskID int64) ([]string, error)
 	// Oldest link first.
 	ListTaskBranches(ctx context.Context, taskID int64) ([]TaskBranch, error)
+	ListUnfinishedRequests(ctx context.Context) ([]ApiRequest, error)
 	// Comments in this file stay ASCII-only: sqlc v1.31.1 corrupts any query
 	// that uses alias.* when its comment block contains non-ASCII (a
 	// byte-vs-rune offset bug in star expansion; one em dash yields SELECp).
 	// Columns are enumerated rather than written as w.* so this query
 	// survives a non-ASCII comment slipping in.
 	ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
+	PruneRequests(ctx context.Context, finishedAt sql.NullString) (int64, error)
+	// Back to pending for the daemon to pick up (run.resume, run.retry). error
+	// is kept, unlike every other move: it is how the runner that claims a
+	// retried run knows why it failed. tmux_session is cleared, since the run
+	// is the daemon's from here on.
+	QueueRun(ctx context.Context, id int64) (int64, error)
 	// Half of Store.DeleteProject's transaction: project_id carries no foreign
 	// key (see 00007's comment), so orphan prevention is explicit here.
 	ReassignProjectTasks(ctx context.Context, arg ReassignProjectTasksParams) error
@@ -226,6 +236,7 @@ type Querier interface {
 	// of the three fields. instr, not LIKE, so a typed % or _ is literal.
 	// Title hits sort first, then newest.
 	SearchTasks(ctx context.Context, arg SearchTasksParams) ([]Task, error)
+	SetApprovalDevice(ctx context.Context, arg SetApprovalDeviceParams) error
 	SetProjectArchived(ctx context.Context, arg SetProjectArchivedParams) error
 	// '' clears the default working directory; see migration 00010.
 	SetProjectCwd(ctx context.Context, arg SetProjectCwdParams) error
@@ -290,6 +301,10 @@ type Querier interface {
 	// has now, so fixing the step is enough to make the retry differ from the
 	// failure.
 	SetStepRunSettings(ctx context.Context, arg SetStepRunSettingsParams) error
+	// The step run's total over every claude process that ran it, tallied from
+	// its log (usage.ParseStepLog). A total and not an increment: a daemon that
+	// restarts can come upon the same result again, and must not count it twice.
+	SetStepRunUsage(ctx context.Context, arg SetStepRunUsageParams) error
 	SetStepSortOrder(ctx context.Context, arg SetStepSortOrderParams) error
 	SetTaskBody(ctx context.Context, arg SetTaskBodyParams) error
 	// Replaces the body only while it is still the one the caller read, so a

@@ -20,7 +20,6 @@ import (
 
 	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/jira"
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/vcs"
@@ -92,10 +91,9 @@ type Store interface {
 	DeleteSession(ctx context.Context, id int64) error
 	ListSessionsForTask(ctx context.Context, taskID int64) ([]task.Session, error)
 	// Schedules (schedules.go): the Schedules view and its pause / run-now
-	// writes; runner.Tick (the backup ticker) needs DueSchedules/ClaimSchedule.
+	// write; runner.TickVia (the backup ticker) needs a runner.ScheduleStore.
 	ListSchedules(ctx context.Context) ([]workflow.Schedule, error)
 	SetScheduleEnabled(ctx context.Context, id int64, enabled bool, now time.Time) error
-	StartScheduleNow(ctx context.Context, id int64) (workflow.Run, error)
 	DueSchedules(ctx context.Context, now time.Time) ([]workflow.Schedule, error)
 	ClaimSchedule(ctx context.Context, id int64, now time.Time) (workflow.ScheduleClaim, error)
 	// The agents view (agents.go): a project's sessions across its tasks,
@@ -132,32 +130,21 @@ type Store interface {
 	SetEdge(ctx context.Context, fromStepID int64, outcome string, toStepID int64, maxIterations *int64) (workflow.Edge, error)
 	DeleteEdge(ctx context.Context, id int64) error
 
-	// Workflow runs (workflowrun.go): `w` creates the run and starts its
-	// runner in tmux (runner.Launch, which needs GetRun/SetRunTmuxSession,
-	// i.e. runner.LaunchStore); the runner drives it from there.
+	// Workflow runs (workflowrun.go). Every change to one goes through the
+	// daemon (app.runs); the TUI only reads them. FailRun is for the backup
+	// ticker.
 	GetRun(ctx context.Context, id int64) (workflow.Run, error)
-	CreateRun(ctx context.Context, workflowID, taskID int64, cwd string) (workflow.Run, error)
-	SetRunTmuxSession(ctx context.Context, id int64, name string) error
 	FailRun(ctx context.Context, id int64, reason string) error
 
 	// Watching and steering runs (runview.go, the detail pane's WORKFLOWS
-	// section, pollRuns). Reads only, plus the writes the CLI would make:
-	// SetRunState for pause/cancel, RetryRun for `p` on a failed run (the
-	// write runner.Retry makes, so *store.Store satisfies runner.RetryStore
-	// through this interface) and FinishStepRun for a gate.
+	// section, pollRuns).
 	GetWorkflow(ctx context.Context, id int64) (workflow.Workflow, error)
 	GetStep(ctx context.Context, id int64) (workflow.Step, error)
 	OutgoingEdges(ctx context.Context, stepID int64) ([]workflow.Edge, error)
 	ListActiveRuns(ctx context.Context) ([]workflow.Run, error)
 	ListRunsForTask(ctx context.Context, taskID int64) ([]workflow.Run, error)
-	SetRunState(ctx context.Context, id int64, st workflow.RunState) error
-	RetryRun(ctx context.Context, id int64) error
 	GetStepRun(ctx context.Context, id int64) (workflow.StepRun, error)
 	ListStepRunsForRun(ctx context.Context, runID int64) ([]workflow.StepRun, error)
-	FinishStepRun(ctx context.Context, id int64, outcome, deliverable string) error
-	// Takeover (takeover.go): "rerun this step" clears the step run's
-	// session through runner.RestartStep, which needs this write.
-	SetStepRunSession(ctx context.Context, id int64, externalID string) error
 }
 
 // ChangeWatcher is the slice of store.Watcher the TUI needs: a cheap "has
@@ -187,14 +174,15 @@ func Run(ctx context.Context, s Store, watcher ChangeWatcher, dbPath string) err
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
 
-	p := tea.NewProgram(newApp(ctx, s, dbPath), tea.WithContext(ctx))
+	model := newApp(ctx, s, dbPath)
+	defer model.runs.Close()
+	p := tea.NewProgram(model, tea.WithContext(ctx))
 	go runSessionPoller(pollCtx, s, p.Send)
 	startQuotaPoller(pollCtx, p.Send)
 	startUsagePoller(pollCtx, p.Send)
 	go runPanePreviewTicker(pollCtx, panePreviewInterval, p.Send)
-	go runScheduleTicker(pollCtx, s, func(ctx context.Context, runID int64) (string, error) {
-		return runner.Launch(ctx, s, runID, dbPath, false)
-	}, backupTickInterval)
+	go runScheduleTicker(pollCtx, s, model.runs, backupTickInterval)
+	go runDaemonKeeper(pollCtx, s, model.runs, daemonKeepInterval)
 	if watcher != nil {
 		go runChangeWatcher(pollCtx, watcher, changePollInterval, p.Send)
 	}
@@ -489,9 +477,8 @@ type (
 		defaultCwd string
 	}
 	workflowRunStartedMsg struct {
-		req         workflowRunRequest
-		run         workflow.Run
-		tmuxSession string
+		req workflowRunRequest
+		run workflow.Run
 	}
 
 	// Run view messages (runview.go). runsForViewMsg carries a task's runs
@@ -520,6 +507,8 @@ type (
 		from, to  int64
 		rendered  []string
 		raw       []string
+		follow    *logFollow // set for a piece of a run.log stream
+		done      bool       // the stream is over
 	}
 	// recapsDrainedMsg carries the backgrounded sessions this instance
 	// successfully claimed the owed recap for (see drainRecapsCmd) —
@@ -871,6 +860,7 @@ type app struct {
 
 	loaded bool   // first tasksLoadedMsg arrived; until then, loading frame
 	dbPath string // shown on the loading frame; "" hides the line
+	runs   RunControl
 
 	status flash
 }
@@ -882,6 +872,7 @@ func newApp(ctx context.Context, s Store, dbPath string) app {
 		ctx:             ctx,
 		store:           s,
 		dbPath:          dbPath,
+		runs:            openRuns(dbPath),
 		keys:            defaultKeyMap(),
 		styles:          styles,
 		mode:            modeList,
@@ -1035,8 +1026,8 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.openWorkflowCwdPrompt(msg)
 
 	case workflowRunStartedMsg:
-		a.status = flash{kind: flashAdd, text: fmt.Sprintf("started %s on #%d as run %d (%s) — v to watch",
-			msg.req.w.Name, msg.req.t.ID, msg.run.ID, msg.tmuxSession)}
+		a.status = flash{kind: flashAdd, text: fmt.Sprintf("started %s on #%d as run %d — v to watch",
+			msg.req.w.Name, msg.req.t.ID, msg.run.ID)}
 		return a, nil
 
 	case runsForViewMsg:
@@ -1056,6 +1047,9 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(a.applyRunView(msg), settle)
 
 	case runLogLoadedMsg:
+		if msg.follow != nil {
+			return a, a.applyFollowedLog(msg)
+		}
 		switch a.mode {
 		case modeRun:
 			a.applyRunLog(msg)

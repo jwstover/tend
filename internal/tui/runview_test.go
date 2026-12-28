@@ -12,56 +12,21 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/jwstover/tend/internal/usage"
 
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/vcs"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
-// stubRunnerAlive pins the runner liveness check, so no test asks the
-// real tmux server whether a run's runner exists.
+// stubRunnerAlive pins the liveness checks: whether the tmux session of a
+// runner from before the daemon exists, and whether the daemon is still
+// driving a run.
 func stubRunnerAlive(t *testing.T, alive bool) {
 	t.Helper()
 	prev := runnerAlive
 	runnerAlive = func(workflow.Run) bool { return alive }
-	t.Cleanup(func() { runnerAlive = prev })
-}
-
-// stubResumeRunner replaces runner.Resume with one that records the call.
-func stubResumeRunner(t *testing.T) *launchRecord {
-	t.Helper()
-	rec := &launchRecord{}
-	prev := resumeRunner
-	resumeRunner = func(ctx context.Context, s runner.LaunchStore, runID int64, dbPath string) (string, error) {
-		rec.runID, rec.dbPath = runID, dbPath
-		return "tend-wf-stub", nil
-	}
-	t.Cleanup(func() { resumeRunner = prev })
-	return rec
-}
-
-// retryRecord is what the retryRunner stub saw: which run, against which
-// database, whether the step was to start over, and how many times.
-type retryRecord struct {
-	runID  int64
-	dbPath string
-	fresh  bool
-	calls  int
-}
-
-// stubRetryRunner replaces runner.Retry with one that records the call.
-func stubRetryRunner(t *testing.T) *retryRecord {
-	t.Helper()
-	rec := &retryRecord{}
-	prev := retryRunner
-	retryRunner = func(ctx context.Context, s runner.RetryStore, runID int64, dbPath string, fresh bool) (string, error) {
-		rec.runID, rec.dbPath, rec.fresh = runID, dbPath, fresh
-		rec.calls++
-		return "tend-wf-stub", nil
-	}
-	t.Cleanup(func() { retryRunner = prev })
-	return rec
+	testDaemon.driving = alive
+	t.Cleanup(func() { runnerAlive, testDaemon.driving = prev, false })
 }
 
 // liveRun is a run the runner has claimed and started a step of: a task,
@@ -271,6 +236,10 @@ func TestDetailPaneShowsWorkflowsSection(t *testing.T) {
 	stubRunnerAlive(t, false)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
+	// Only a runner from before the daemon, hosted in tmux, can be gone.
+	if err := s.SetRunTmuxSession(context.Background(), l.run.ID, "tend-wf-1"); err != nil {
+		t.Fatalf("SetRunTmuxSession: %v", err)
+	}
 	m = drive(t, m, tea.WindowSizeMsg{Width: 160, Height: 40})
 	m = drive(t, m, refreshMsg{})
 	m = drive(t, m, keyPress(']'))
@@ -464,7 +433,6 @@ func TestRunViewGateInputWrapsToPane(t *testing.T) {
 func TestRunViewPauseResumeCancel(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, true)
-	rec := stubResumeRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
 	m = drive(t, m, refreshMsg{})
@@ -481,8 +449,8 @@ func TestRunViewPauseResumeCancel(t *testing.T) {
 	}
 
 	m = drive(t, m, keyPress('p'))
-	if rec.runID != l.run.ID {
-		t.Errorf("resume launched for run %d, want %d", rec.runID, l.run.ID)
+	if got := testDaemon.named("resume"); len(got) != 1 || got[0].runID != l.run.ID {
+		t.Errorf("resume calls = %+v, want one for run %d", got, l.run.ID)
 	}
 	if a := m.(app); a.status.isErr || !strings.Contains(a.status.text, "resumed") {
 		t.Errorf("status = %+v, want a resumed flash", a.status)
@@ -529,7 +497,6 @@ func failRun(t *testing.T, s *store.Store, m tea.Model, runID int64, reason stri
 // without a call. The footer offers `p retry` for a failed run.
 func TestRunViewRetryFailedRunPicker(t *testing.T) {
 	stubRunnerAlive(t, false)
-	rec := stubRetryRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
 	m = drive(t, m, tea.WindowSizeMsg{Width: 140, Height: 40})
@@ -547,8 +514,8 @@ func TestRunViewRetryFailedRunPicker(t *testing.T) {
 	if !a.retry.open || a.retry.run.ID != l.run.ID || a.retry.stepRun.ID != l.stepRun.ID {
 		t.Fatalf("retry picker = %+v, want it open on the failed step", a.retry)
 	}
-	if rec.calls != 0 {
-		t.Fatalf("opening the picker called retryRunner %d time(s)", rec.calls)
+	if got := testDaemon.named("retry"); len(got) != 0 {
+		t.Fatalf("opening the picker retried: %+v", got)
 	}
 	content := ansi.Strip(m.View().Content)
 	for _, want := range []string{"retry implement", "failed", "1 retry the step", "2 rerun the step", "esc leave the run as it is"} {
@@ -560,8 +527,8 @@ func TestRunViewRetryFailedRunPicker(t *testing.T) {
 	// esc closes it with nothing done.
 	m = drive(t, m, esc())
 	a = m.(app)
-	if a.retry.open || rec.calls != 0 {
-		t.Fatalf("after esc: picker open=%v, retryRunner calls=%d; want closed and no call", a.retry.open, rec.calls)
+	if got := testDaemon.named("retry"); a.retry.open || len(got) != 0 {
+		t.Fatalf("after esc: picker open=%v, retries %+v; want closed and no call", a.retry.open, got)
 	}
 	if !strings.Contains(a.status.text, "stays failed") {
 		t.Errorf("status = %+v, want a stays-failed hint", a.status)
@@ -571,8 +538,8 @@ func TestRunViewRetryFailedRunPicker(t *testing.T) {
 	m = drive(t, m, keyPress('p'))
 	m = drive(t, m, enter())
 	a = m.(app)
-	if rec.calls != 1 || rec.runID != l.run.ID || rec.fresh || rec.dbPath != a.dbPath {
-		t.Fatalf("retryRunner = %+v, want one call for run %d with fresh=false against %q", rec, l.run.ID, a.dbPath)
+	if got := testDaemon.named("retry"); len(got) != 1 || got[0].runID != l.run.ID || got[0].flag {
+		t.Fatalf("retries = %+v, want one call for run %d with fresh=false", testDaemon.named("retry"), l.run.ID)
 	}
 	if a.retry.open || a.status.isErr || !strings.Contains(a.status.text, "retried") {
 		t.Errorf("picker open=%v status=%+v, want it closed with a retried flash", a.retry.open, a.status)
@@ -586,8 +553,8 @@ func TestRunViewRetryFailedRunPicker(t *testing.T) {
 	}
 	m = drive(t, m, keyPress('2'))
 	a = m.(app)
-	if rec.calls != 2 || rec.runID != l.run.ID || !rec.fresh {
-		t.Fatalf("retryRunner = %+v, want a second call for run %d with fresh=true", rec, l.run.ID)
+	if got := testDaemon.named("retry"); len(got) != 2 || got[1].runID != l.run.ID || !got[1].flag {
+		t.Fatalf("retries = %+v, want a second call for run %d with fresh=true", testDaemon.named("retry"), l.run.ID)
 	}
 	if a.retry.open || a.status.isErr || !strings.Contains(a.status.text, "retried") {
 		t.Errorf("picker open=%v status=%+v, want it closed with a retried flash", a.retry.open, a.status)
@@ -600,7 +567,6 @@ func TestRunViewRetryFailedRunPicker(t *testing.T) {
 func TestRunViewRetryFinishedStepSkipsPicker(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	rec := stubRetryRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
 	if err := s.FinishStepRun(ctx, l.stepRun.ID, "done", "PR #7"); err != nil {
@@ -615,11 +581,11 @@ func TestRunViewRetryFinishedStepSkipsPicker(t *testing.T) {
 	if a.retry.open {
 		t.Fatalf("retry picker opened for a finished step: %+v", a.retry)
 	}
-	if rec.calls != 1 || rec.runID != l.run.ID || rec.fresh || rec.dbPath != a.dbPath {
-		t.Fatalf("retryRunner = %+v, want one call for run %d with fresh=false against %q", rec, l.run.ID, a.dbPath)
+	if got := testDaemon.named("retry"); len(got) != 1 || got[0].runID != l.run.ID || got[0].flag {
+		t.Fatalf("retries = %+v, want one call for run %d with fresh=false", testDaemon.named("retry"), l.run.ID)
 	}
-	if a.status.isErr || !strings.Contains(a.status.text, "retried") || !strings.Contains(a.status.text, "tend-wf-stub") {
-		t.Errorf("status = %+v, want a retried flash naming the tmux session", a.status)
+	if a.status.isErr || !strings.Contains(a.status.text, "retried") {
+		t.Errorf("status = %+v, want a retried flash", a.status)
 	}
 }
 
@@ -1172,7 +1138,7 @@ func TestRunViewLogHeadingShowsStepUsage(t *testing.T) {
 		t.Errorf("a step with no usage should show none:\n%s", c)
 	}
 
-	if err := s.AddStepRunUsage(context.Background(), l.stepRun.ID,
+	if err := s.SetStepRunUsage(context.Background(), l.stepRun.ID,
 		usage.Tokens{Input: 1000, CacheCreation: 1000, CacheRead: 8000, Output: 500}); err != nil {
 		t.Fatal(err)
 	}

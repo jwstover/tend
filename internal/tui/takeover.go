@@ -1,7 +1,6 @@
 package tui
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -9,8 +8,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/jwstover/tend/internal/agent"
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -22,22 +19,20 @@ import (
 // a takeover is: make the runner let go, then resume the step's session
 // exactly as `r` resumes any session.
 //
-//  1. `t` in the run view (or `r` on a paused run's step session) writes
-//     paused on the run. The runner polls for that, SIGTERMs its claude
-//     (whose transcript stays resumable) and exits; its tmux session
-//     going away is how the TUI knows it has let go (waitRunnerGone). A
-//     run whose runner had already died skips straight through.
+//  1. `t` in the run view (or `r` on a paused run's step session)
+//     pauses the run. The daemon SIGTERMs the step's claude (whose
+//     transcript stays resumable), and the TUI waits until the daemon says
+//     it is no longer driving the run (waitRunnerGone).
 //  2. The step's session is resumed interactively, tmux-wrapped, with the
 //     step's MCP tools bound (finish_step works by hand too), and the
 //     terminal handed over -- resumeSessionCmd with a takeoverRef.
 //  3. On return the takeover picker asks what the run should do now:
-//     continue (pick this step's outcome and a deliverable, then a fresh
-//     runner routes on it; or just resume when finish_step was already
-//     called from inside the session), hand the step back for the runner
-//     to finish headlessly, rerun the step from scratch on a fresh
-//     session (runner.RestartStep), or abandon the run. Every resume goes
-//     through runner.Resume, the same path as `tend workflow resume`, so
-//     a takeover of a run whose runner died behaves like a resume after.
+//     continue (pick this step's outcome and a deliverable, and the run
+//     routes on it; or just resume when finish_step was already called
+//     from inside the session), hand the step back to be finished
+//     headlessly, rerun the step from scratch on a fresh session, or
+//     abandon the run. Every resume is run.resume, the same as `tend
+//     workflow resume`.
 //
 // A gate has no session; taking one over is approving or rejecting it,
 // and `t` says so.
@@ -72,25 +67,34 @@ var (
 	runnerStopPoll    = 250 * time.Millisecond
 )
 
-// waitRunnerGone blocks until no tmux session hosts run's runner, or the
-// timeout passes. It is what makes a takeover safe: until the runner has
-// exited, its headless claude may still be writing the step's transcript,
-// and an interactive claude on top of it is exactly the two-processes-
-// one-transcript hazard the session machinery exists to avoid. A run
-// whose runner already died returns at once.
-func waitRunnerGone(ctx context.Context, run workflow.Run) error {
+// waitRunnerGone blocks until nothing is driving run, or the timeout
+// passes. It is what makes a takeover safe: until then the step's headless
+// claude may still be writing its transcript, and an interactive claude on
+// top of it is exactly the two-processes-one-transcript hazard the session
+// machinery exists to avoid. For a run started before the daemon that means
+// its tmux session is gone.
+func (a app) waitRunnerGone(run workflow.Run) error {
 	deadline := time.Now().Add(runnerStopTimeout)
 	for {
-		if !runnerAlive(run) {
+		driving := false
+		if run.TmuxSession != "" {
+			driving = runnerAlive(run)
+		} else {
+			var err error
+			if driving, err = a.runs.Driving(a.ctx, run.ID); err != nil {
+				return err
+			}
+		}
+		if !driving {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("run %d is paused but its runner (%s) has not stopped after %s; press t again once it has",
-				run.ID, agent.RunnerSessionName(run.ID), runnerStopTimeout)
+			return fmt.Errorf("run %d is paused but its step has not stopped after %s; press t again once it has",
+				run.ID, runnerStopTimeout)
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-a.ctx.Done():
+			return a.ctx.Err()
 		case <-time.After(runnerStopPoll):
 		}
 	}
@@ -143,11 +147,11 @@ func (a *app) takeoverStep() tea.Cmd {
 func (a app) takeoverCmd(run workflow.Run, cur workflow.StepRun) tea.Cmd {
 	return func() tea.Msg {
 		if run.State == workflow.RunRunning {
-			if err := a.store.SetRunState(a.ctx, run.ID, workflow.RunPaused); err != nil {
+			if err := a.runs.Pause(a.ctx, run.ID); err != nil {
 				return errMsg{err}
 			}
 		}
-		if err := waitRunnerGone(a.ctx, run); err != nil {
+		if err := a.waitRunnerGone(run); err != nil {
 			return statusMsg{isErr: true, text: err.Error()}
 		}
 		sessions, err := a.store.ListSessionsForTask(a.ctx, run.TaskID)
@@ -294,7 +298,7 @@ func (p takeoverPicker) choices() []takeoverChoice {
 			takeoverChoice{
 				label: "rerun the step",
 				desc:  "a fresh session on the same step run; the runner starts " + p.stepName + " over",
-				act:   closing(func(a *app) tea.Cmd { return a.rerunStepCmd(run.ID, sr.ID, p.stepName) }),
+				act:   closing(func(a *app) tea.Cmd { return a.rerunStepCmd(run.ID, p.stepName) }),
 			})
 	}
 	return append(out, takeoverChoice{
@@ -445,36 +449,38 @@ func (a app) takeoverPickerView() string {
 // --- actions --------------------------------------------------------------
 
 // finishTakenOverStep records the outcome and deliverable chosen for a
-// step finished by hand -- the same one-shot FinishStepRun finish_step
-// makes -- then starts a runner, which sees the finished step and routes
-// on it. A step finished meanwhile (from inside a backgrounded session,
-// say) keeps its own outcome and the run is resumed regardless.
+// step finished by hand, and sends the run on. A step finished meanwhile
+// (from inside a backgrounded session, say) keeps its own outcome and the
+// run is resumed regardless.
 func (a app) finishTakenOverStep(stepRunID int64, outcome, deliverable string) tea.Cmd {
 	return func() tea.Msg {
 		sr, err := a.store.GetStepRun(a.ctx, stepRunID)
 		if err != nil {
 			return errMsg{err}
 		}
-		note := outcome
 		if sr.Finished() {
-			note = fmt.Sprintf("%s (already handed off)", sr.Outcome)
-		} else if err := a.store.FinishStepRun(a.ctx, stepRunID, outcome, deliverable); err != nil {
+			return a.resumeRunCmd(sr.RunID, fmt.Sprintf("step finished as %s (already handed off)", sr.Outcome))()
+		}
+		if err := a.runs.FinishStep(a.ctx, sr.RunID, outcome, deliverable); err != nil {
 			return errMsg{err}
 		}
-		return a.resumeRunCmd(sr.RunID, "step finished as "+note)()
+		text := fmt.Sprintf("step finished as %s · run %d resumed", outcome, sr.RunID)
+		return refreshMsg{status: flash{kind: flashAdd, text: text}}
 	}
 }
 
-// resumeRunCmd starts a fresh runner for the paused run (runner.Resume,
-// the `tend workflow resume` path, which refuses a run whose runner is
-// still alive or that has ended). what, when set, prefixes the flash.
+// resumeRunCmd sends the paused run on, as `tend workflow resume` does.
+// what, when set, prefixes the flash.
 func (a app) resumeRunCmd(runID int64, what string) tea.Cmd {
+	return a.resumeRun(runID, false, what)
+}
+
+func (a app) resumeRun(runID int64, startOver bool, what string) tea.Cmd {
 	return func() tea.Msg {
-		name, err := resumeRunner(a.ctx, a.store, runID, a.dbPath)
-		if err != nil {
+		if err := a.runs.Resume(a.ctx, runID, startOver); err != nil {
 			return errMsg{err}
 		}
-		text := fmt.Sprintf("run %d resumed (%s)", runID, name)
+		text := fmt.Sprintf("run %d resumed", runID)
 		if what != "" {
 			text = what + " · " + text
 		}
@@ -482,22 +488,16 @@ func (a app) resumeRunCmd(runID int64, what string) tea.Cmd {
 	}
 }
 
-// rerunStepCmd asks the next runner to start the step over on a fresh
-// session (runner.RestartStep clears the step run's session id, which
-// resumeStep reads as "begin a new attempt"), then starts that runner.
-func (a app) rerunStepCmd(runID, stepRunID int64, stepName string) tea.Cmd {
-	return func() tea.Msg {
-		if err := runner.RestartStep(a.ctx, a.store, stepRunID); err != nil {
-			return errMsg{err}
-		}
-		return a.resumeRunCmd(runID, stepName+" will be rerun")()
-	}
+// rerunStepCmd sends the run on with its step started over on a fresh
+// session.
+func (a app) rerunStepCmd(runID int64, stepName string) tea.Cmd {
+	return a.resumeRun(runID, true, stepName+" will be rerun")
 }
 
 // cancelPausedRunCmd is the picker's abandon: the run ends cancelled, and
 // with no runner alive there is no step left to kill.
 func (a app) cancelPausedRunCmd(runID int64) tea.Cmd {
 	return a.mutate(flash{kind: flashDone, text: fmt.Sprintf("run %d cancelled", runID)}, func() error {
-		return a.store.SetRunState(a.ctx, runID, workflow.RunCancelled)
+		return a.runs.Cancel(a.ctx, runID)
 	})
 }

@@ -252,22 +252,3 @@ func TestRunRetryReevaluatesEdgesWhenNoStepIsUnfinished(t *testing.T) {
 		t.Errorf("run = %+v, want done", got)
 	}
 }
-
-// Retry itself only touches a failed run; everything else is refused
-// before tmux is even consulted.
-func TestRetryRefusesRunsThatHaveNotFailed(t *testing.T) {
-	f := newFixture(t)
-	f.step("implement", workflow.StepAgent)
-	run := f.run()
-	for _, st := range []workflow.RunState{workflow.RunPending, workflow.RunRunning, workflow.RunPaused, workflow.RunCancelled} {
-		if st != workflow.RunPending {
-			if err := f.s.SetRunState(f.ctx, run.ID, st); err != nil {
-				t.Fatalf("SetRunState(%s): %v", st, err)
-			}
-		}
-		_, err := Retry(f.ctx, f.s, run.ID, "/tmp/tend.db", false)
-		if !errors.Is(err, workflow.ErrRunNotFailed) || !strings.Contains(err.Error(), string(st)) {
-			t.Errorf("Retry on a %s run = %v, want ErrRunNotFailed naming the state", st, err)
-		}
-	}
-}

@@ -637,10 +637,9 @@ func TestFinishRunAtStepEndsRunOnce(t *testing.T) {
 	}
 }
 
-// AddStepRunUsage sums rather than replaces, because a step run that was
-// resumed, nudged or retried has several claude processes each reporting
-// only their own usage (tend task #28).
-func TestAddStepRunUsageAccumulates(t *testing.T) {
+// The runner works out the total itself, from the log, and may record it
+// again after a restart (tend task #342).
+func TestSetStepRunUsageReplaces(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	w := mustWorkflow(t, s, "fix a bug")
@@ -654,13 +653,13 @@ func TestAddStepRunUsageAccumulates(t *testing.T) {
 		t.Errorf("fresh step run Usage = %+v, want zero", sr.Usage)
 	}
 
-	if err := s.AddStepRunUsage(ctx, sr.ID, usage.Tokens{Input: 5, Output: 50, CacheCreation: 100, CacheRead: 1000}); err != nil {
-		t.Fatalf("AddStepRunUsage (1st): %v", err)
+	if err := s.SetStepRunUsage(ctx, sr.ID, usage.Tokens{Input: 5, Output: 50, CacheCreation: 100, CacheRead: 1000}); err != nil {
+		t.Fatalf("SetStepRunUsage (1st): %v", err)
 	}
-	if err := s.AddStepRunUsage(ctx, sr.ID, usage.Tokens{Input: 3, Output: 20, CacheCreation: 0, CacheRead: 400}); err != nil {
-		t.Fatalf("AddStepRunUsage (2nd): %v", err)
+	if err := s.SetStepRunUsage(ctx, sr.ID, usage.Tokens{Input: 3, Output: 20, CacheCreation: 0, CacheRead: 400}); err != nil {
+		t.Fatalf("SetStepRunUsage (2nd): %v", err)
 	}
-	want := usage.Tokens{Input: 8, Output: 70, CacheCreation: 100, CacheRead: 1400}
+	want := usage.Tokens{Input: 3, Output: 20, CacheCreation: 0, CacheRead: 400}
 
 	got, err := s.GetStepRun(ctx, sr.ID)
 	if err != nil {
@@ -678,8 +677,8 @@ func TestAddStepRunUsageAccumulates(t *testing.T) {
 		t.Errorf("ListStepRunsForRun = %+v, want one row with Usage %+v", list, want)
 	}
 
-	if err := s.AddStepRunUsage(ctx, 9999, usage.Tokens{Input: 1}); err != nil {
-		t.Errorf("AddStepRunUsage(unknown id) = %v, want nil", err)
+	if err := s.SetStepRunUsage(ctx, 9999, usage.Tokens{Input: 1}); err != nil {
+		t.Errorf("SetStepRunUsage(unknown id) = %v, want nil", err)
 	}
 	if got, err = s.GetStepRun(ctx, sr.ID); err != nil || got.Usage != want {
 		t.Errorf("Usage after an unknown-id call = %+v (err %v), want unchanged %+v", got.Usage, err, want)

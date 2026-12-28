@@ -64,38 +64,6 @@ func (q *Queries) AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams
 	return err
 }
 
-const addStepRunUsage = `-- name: AddStepRunUsage :exec
-UPDATE workflow_step_runs
-SET input_tokens          = input_tokens + ?1,
-    output_tokens         = output_tokens + ?2,
-    cache_creation_tokens = cache_creation_tokens + ?3,
-    cache_read_tokens     = cache_read_tokens + ?4
-WHERE id = ?5
-`
-
-type AddStepRunUsageParams struct {
-	InputTokens         int64
-	OutputTokens        int64
-	CacheCreationTokens int64
-	CacheReadTokens     int64
-	ID                  int64
-}
-
-// Token counts accumulate rather than replace: a result event reports one
-// claude process's usage, and a step run that was resumed, nudged or
-// retried ran several against the same row. Adding is what keeps the row
-// agreeing with usage.ParseStepLog's tally of the same log.
-func (q *Queries) AddStepRunUsage(ctx context.Context, arg AddStepRunUsageParams) error {
-	_, err := q.db.ExecContext(ctx, addStepRunUsage,
-		arg.InputTokens,
-		arg.OutputTokens,
-		arg.CacheCreationTokens,
-		arg.CacheReadTokens,
-		arg.ID,
-	)
-	return err
-}
-
 const claimRun = `-- name: ClaimRun :execrows
 UPDATE workflow_runs
 SET state = 'running',
@@ -713,6 +681,45 @@ func (q *Queries) ListEdgesFromStep(ctx context.Context, fromStepID int64) ([]Wo
 	return items, nil
 }
 
+const listRuns = `-- name: ListRuns :many
+SELECT id, workflow_id, task_id, cwd, state, current_step_run_id, tmux_session, started_at, ended_at, error, schedule_id FROM workflow_runs ORDER BY started_at DESC, id DESC
+`
+
+func (q *Queries) ListRuns(ctx context.Context) ([]WorkflowRun, error) {
+	rows, err := q.db.QueryContext(ctx, listRuns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkflowRun{}
+	for rows.Next() {
+		var i WorkflowRun
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkflowID,
+			&i.TaskID,
+			&i.Cwd,
+			&i.State,
+			&i.CurrentStepRunID,
+			&i.TmuxSession,
+			&i.StartedAt,
+			&i.EndedAt,
+			&i.Error,
+			&i.ScheduleID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunsForTask = `-- name: ListRunsForTask :many
 SELECT id, workflow_id, task_id, cwd, state, current_step_run_id, tmux_session, started_at, ended_at, error, schedule_id
 FROM workflow_runs
@@ -954,6 +961,24 @@ func (q *Queries) ListWorkflows(ctx context.Context) ([]ListWorkflowsRow, error)
 	return items, nil
 }
 
+const queueRun = `-- name: QueueRun :execrows
+UPDATE workflow_runs
+SET state = 'pending', tmux_session = ''
+WHERE id = ? AND state IN ('pending', 'paused', 'running', 'waiting_review')
+`
+
+// Back to pending for the daemon to pick up (run.resume, run.retry). error
+// is kept, unlike every other move: it is how the runner that claims a
+// retried run knows why it failed. tmux_session is cleared, since the run
+// is the daemon's from here on.
+func (q *Queries) QueueRun(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, queueRun, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const renameWorkflow = `-- name: RenameWorkflow :exec
 UPDATE workflows
 SET name       = ?,
@@ -1191,6 +1216,37 @@ func (q *Queries) SetStepRunSettings(ctx context.Context, arg SetStepRunSettings
 		arg.Model,
 		arg.PermissionMode,
 		arg.AdvisorModel,
+		arg.ID,
+	)
+	return err
+}
+
+const setStepRunUsage = `-- name: SetStepRunUsage :exec
+UPDATE workflow_step_runs
+SET input_tokens          = ?1,
+    output_tokens         = ?2,
+    cache_creation_tokens = ?3,
+    cache_read_tokens     = ?4
+WHERE id = ?5
+`
+
+type SetStepRunUsageParams struct {
+	InputTokens         int64
+	OutputTokens        int64
+	CacheCreationTokens int64
+	CacheReadTokens     int64
+	ID                  int64
+}
+
+// The step run's total over every claude process that ran it, tallied from
+// its log (usage.ParseStepLog). A total and not an increment: a daemon that
+// restarts can come upon the same result again, and must not count it twice.
+func (q *Queries) SetStepRunUsage(ctx context.Context, arg SetStepRunUsageParams) error {
+	_, err := q.db.ExecContext(ctx, setStepRunUsage,
+		arg.InputTokens,
+		arg.OutputTokens,
+		arg.CacheCreationTokens,
+		arg.CacheReadTokens,
 		arg.ID,
 	)
 	return err

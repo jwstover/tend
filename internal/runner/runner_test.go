@@ -1271,9 +1271,9 @@ func TestRunNudgesOnceForMissingHandoff(t *testing.T) {
 	}
 }
 
-// A nudge runs a second claude process against the same step run, so its
-// usage must add to the first attempt's rather than replace it -- the
-// case an absolute SET would get wrong (tend task #28).
+// A nudge runs a second claude process against the same step run, so the
+// step's total must cover both (tend task #28). Taking the run over again
+// must not count them twice.
 func TestRunRecordsStepUsage(t *testing.T) {
 	f := newFixture(t)
 	f.step("implement", workflow.StepAgent)
@@ -1289,16 +1289,14 @@ func TestRunRecordsStepUsage(t *testing.T) {
 			return success("ok"), nil
 		}
 		if !req.Resume {
-			res := success("LGTM, approving.")
-			res.Usage = firstUsage
-			return res, nil
+			logUsage(t, req.StepRun.LogPath, firstUsage)
+			return success("LGTM, approving."), nil
 		}
 		if err := f.s.FinishStepRun(f.ctx, req.StepRun.ID, "approve", "LGTM"); err != nil {
 			t.Errorf("FinishStepRun from the nudged agent: %v", err)
 		}
-		res := success("Called finish_step.")
-		res.Usage = nudgeUsage
-		return res, nil
+		logUsage(t, req.StepRun.LogPath, nudgeUsage)
+		return success("Called finish_step."), nil
 	}
 	run := f.run()
 
@@ -1313,6 +1311,30 @@ func TestRunRecordsStepUsage(t *testing.T) {
 	want := firstUsage.Add(nudgeUsage)
 	if review.Usage != want {
 		t.Errorf("review step run Usage = %+v, want the first attempt plus the nudge's, %+v", review.Usage, want)
+	}
+	r := f.runner()
+	if err := r.recordUsage(f.ctx, review); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.stepRuns(run.ID)[1].Usage; got != want {
+		t.Errorf("Usage recorded again = %+v, want it unchanged, %+v", got, want)
+	}
+}
+
+// logUsage appends a claude process's result event to a step's log.
+func logUsage(t *testing.T, path string, u usage.Tokens) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintf(f, `{"type":"result","usage":{"input_tokens":%d,"output_tokens":%d,"cache_creation_input_tokens":%d,"cache_read_input_tokens":%d}}`+"\n",
+		u.Input, u.Output, u.CacheCreation, u.CacheRead); err != nil {
+		t.Fatal(err)
 	}
 }
 

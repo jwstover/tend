@@ -728,18 +728,15 @@ func (s *Store) SetStepRunSettings(ctx context.Context, id int64, model, permiss
 	return nil
 }
 
-// AddStepRunUsage adds one claude process's token counts to a step run's
-// running total. It adds rather than replaces because a step run that was
-// resumed, nudged or retried ran several processes against the same row,
-// each reporting only its own usage. An unknown id is a no-op, as
-// SetStepRunLogPath is: usage is accounting, not a guard.
-func (s *Store) AddStepRunUsage(ctx context.Context, id int64, t usage.Tokens) error {
-	if err := s.q.AddStepRunUsage(ctx, gen.AddStepRunUsageParams{
+// SetStepRunUsage records a step run's token total over every claude process
+// that ran it. An id that does not exist is not an error.
+func (s *Store) SetStepRunUsage(ctx context.Context, id int64, t usage.Tokens) error {
+	if err := s.q.SetStepRunUsage(ctx, gen.SetStepRunUsageParams{
 		InputTokens: t.Input, OutputTokens: t.Output,
 		CacheCreationTokens: t.CacheCreation, CacheReadTokens: t.CacheRead,
 		ID: id,
 	}); err != nil {
-		return fmt.Errorf("adding usage to step run %d: %w", id, err)
+		return fmt.Errorf("recording usage of step run %d: %w", id, err)
 	}
 	return nil
 }

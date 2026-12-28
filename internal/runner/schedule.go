@@ -101,6 +101,36 @@ func Tick(ctx context.Context, s ScheduleStore, now time.Time, launch LaunchFunc
 	return res, nil
 }
 
+// Starter claims a schedule's due time and creates its run in one change
+// (the daemon's run.start). *daemonclient.Runs satisfies it.
+type Starter interface {
+	StartSchedule(ctx context.Context, scheduleID int64, dueOnly bool) (runID int64, skipped string, err error)
+}
+
+// viaStarter is a ScheduleStore whose claims go through a Starter.
+type viaStarter struct {
+	ScheduleStore
+	starter Starter
+}
+
+func (v viaStarter) ClaimSchedule(ctx context.Context, id int64, _ time.Time) (workflow.ScheduleClaim, error) {
+	runID, skipped, err := v.starter.StartSchedule(ctx, id, true)
+	switch {
+	case err != nil:
+		return workflow.ScheduleClaim{}, err
+	case runID != 0:
+		return workflow.ScheduleClaim{Claimed: true, Run: &workflow.Run{ID: runID}}, nil
+	}
+	return workflow.ScheduleClaim{Claimed: skipped != "", Skipped: skipped}, nil
+}
+
+// TickVia is Tick for a trigger beside the daemon: each due schedule is
+// claimed by asking the daemon to start it, which then drives the run.
+func TickVia(ctx context.Context, s ScheduleStore, starter Starter, now time.Time, guard TickGuard) (TickResult, error) {
+	driven := func(context.Context, int64) (string, error) { return "", nil }
+	return Tick(ctx, viaStarter{s, starter}, now, driven, guard)
+}
+
 // QuotaSkipPercent is the five-hour quota usage at or above which a tick
 // leaves its due schedules for a later one.
 const QuotaSkipPercent = 80

@@ -142,6 +142,7 @@ func newTestApp(t *testing.T) (tea.Model, *store.Store) {
 	}
 	t.Cleanup(func() { s.Close() })
 
+	resetDaemon(t, s)
 	a := newApp(ctx, s, "")
 	staticCursors(&a)
 

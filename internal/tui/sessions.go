@@ -247,7 +247,7 @@ func (a app) resumeGuardedCmd(sess task.Session) tea.Cmd {
 				run.ID, run.State)}
 		}
 		if run.State == workflow.RunPaused && !sr.Finished() {
-			if err := waitRunnerGone(a.ctx, run); err != nil {
+			if err := a.waitRunnerGone(run); err != nil {
 				return statusMsg{isErr: true, text: err.Error()}
 			}
 			return takeoverResume(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel, takeoverRef{runID: run.ID, stepRunID: sr.ID})()

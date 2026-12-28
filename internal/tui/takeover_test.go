@@ -73,7 +73,6 @@ func TestTakeoverPausesRunThenFinishesStepByHand(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
 	rec := stubTakeoverResume(t)
-	resumed := stubResumeRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
 	m = drive(t, m, tea.WindowSizeMsg{Width: 140, Height: 40})
@@ -137,8 +136,8 @@ func TestTakeoverPausesRunThenFinishesStepByHand(t *testing.T) {
 		sr, err := s.GetStepRun(ctx, l.stepRun.ID)
 		return err == nil && sr.Finished() && sr.Outcome == "done" && sr.Deliverable == "PR #9"
 	})
-	if resumed.runID != l.run.ID {
-		t.Errorf("runner resumed for run %d, want %d", resumed.runID, l.run.ID)
+	if !testDaemon.sentOn(l.run.ID) {
+		t.Errorf("daemon calls = %+v, want run %d sent on", testDaemon.calls, l.run.ID)
 	}
 	if a := m.(app); a.status.isErr || !strings.Contains(a.status.text, "resumed") {
 		t.Errorf("status = %+v, want a resumed flash", a.status)
@@ -150,7 +149,6 @@ func TestTakeoverPausesRunThenFinishesStepByHand(t *testing.T) {
 func TestTakeoverContinueWithoutEdgesSkipsOutcomeStage(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	stubResumeRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	edges, err := s.ListEdges(ctx, l.wf.ID)
@@ -182,7 +180,6 @@ func TestTakeoverContinueWithoutEdgesSkipsOutcomeStage(t *testing.T) {
 func TestTakeoverFinishedStepOffersContinueOnly(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	resumed := stubResumeRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	if err := s.FinishStepRun(ctx, l.stepRun.ID, "done", "PR #8"); err != nil {
@@ -201,8 +198,8 @@ func TestTakeoverFinishedStepOffersContinueOnly(t *testing.T) {
 		t.Errorf("picker should say the step handed off and not offer a rerun:\n%s", content)
 	}
 	m = drive(t, m, keyPress('1'))
-	if resumed.runID != l.run.ID {
-		t.Errorf("runner resumed for run %d, want %d", resumed.runID, l.run.ID)
+	if !testDaemon.sentOn(l.run.ID) {
+		t.Errorf("daemon calls = %+v, want run %d sent on", testDaemon.calls, l.run.ID)
 	}
 	if a := m.(app); a.takeover.open || a.modal.Active() {
 		t.Error("continue on a finished step opened something instead of resuming")
@@ -217,15 +214,14 @@ func TestTakeoverFinishedStepOffersContinueOnly(t *testing.T) {
 func TestTakeoverHandBackResumesRunner(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	resumed := stubResumeRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	m = drive(t, m, refreshMsg{})
 	m = drive(t, m, takeoverReturn(l, stepSessionRow(t, l, m).ID))
 
 	m = drive(t, m, keyPress('2'))
-	if resumed.runID != l.run.ID {
-		t.Errorf("runner resumed for run %d, want %d", resumed.runID, l.run.ID)
+	if !testDaemon.sentOn(l.run.ID) {
+		t.Errorf("daemon calls = %+v, want run %d sent on", testDaemon.calls, l.run.ID)
 	}
 	sr, _ := s.GetStepRun(ctx, l.stepRun.ID)
 	if sr.Finished() || sr.SessionExternalID != l.stepRun.SessionExternalID {
@@ -241,7 +237,6 @@ func TestTakeoverHandBackResumesRunner(t *testing.T) {
 func TestTakeoverRerunClearsStepSession(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	resumed := stubResumeRunner(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	m = drive(t, m, refreshMsg{})
@@ -252,8 +247,8 @@ func TestTakeoverRerunClearsStepSession(t *testing.T) {
 		sr, err := s.GetStepRun(ctx, l.stepRun.ID)
 		return err == nil && sr.SessionExternalID == "" && !sr.Finished()
 	})
-	if resumed.runID != l.run.ID {
-		t.Errorf("runner resumed for run %d, want %d", resumed.runID, l.run.ID)
+	if !testDaemon.sentOn(l.run.ID) {
+		t.Errorf("daemon calls = %+v, want run %d sent on", testDaemon.calls, l.run.ID)
 	}
 	if a := m.(app); !strings.Contains(a.status.text, "rerun") {
 		t.Errorf("status = %+v, want a rerun flash", a.status)

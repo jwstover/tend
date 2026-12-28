@@ -9,8 +9,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jwstover/tend/internal/usage"
 )
 
 func TestHeadlessCmdArgv(t *testing.T) {
@@ -140,22 +138,6 @@ func TestParseStreamCountsPermissionDenials(t *testing.T) {
 	}
 	if got.IsError {
 		t.Error("IsError should be false: claude reports a denied run as success")
-	}
-}
-
-// The result event's usage object is what settle persists per step run
-// (tend task #28), so parsing it losslessly matters as much as the other
-// result fields.
-func TestParseStreamReadsUsage(t *testing.T) {
-	line := `{"type":"result","subtype":"success","is_error":false,"result":"pong",` +
-		`"usage":{"input_tokens":5,"output_tokens":50,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000}}`
-	got, err := ParseStream(strings.NewReader(line + "\n"))
-	if err != nil {
-		t.Fatalf("ParseStream: %v", err)
-	}
-	want := usage.Tokens{Input: 5, Output: 50, CacheCreation: 100, CacheRead: 1000}
-	if got.Usage != want {
-		t.Errorf("Usage = %+v, want %+v", got.Usage, want)
 	}
 }
 
@@ -430,6 +412,16 @@ func TestRunHeadlessRealClaude(t *testing.T) {
 	// And the session is on disk where --resume will find it.
 	if n, _ := TranscriptLineCount(cwd, id); n == 0 {
 		t.Errorf("no transcript for %s under %s; the -p session would not be resumable", id, cwd)
+	}
+}
+
+// claude reports a --resume of a session it never had as an error result,
+// which must not read as the step having run and failed.
+func TestParseStreamNoSuchSession(t *testing.T) {
+	line := `{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"startup_failure_reason":"resume_target_not_found"}`
+	got, err := ParseStream(strings.NewReader(line))
+	if err != nil || !got.Found || !got.NoSession {
+		t.Fatalf("ParseStream = %+v, %v; want NoSession", got, err)
 	}
 }
 

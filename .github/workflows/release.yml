@@ -21,6 +21,36 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
+  # Each release keeps a copy of the daemon API's schema, which the tests
+  # compare with the current one. It goes onto the open release PR, so merging
+  # that PR tags it. release-please force-pushes the branch when it updates the
+  # PR, and this job runs after it on every push to put the copy back.
+  api-schema:
+    name: Store the API schema on the release PR
+    needs: release-please
+    runs-on: ubuntu-latest
+    concurrency: api-schema
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch=$(gh pr list --base main --state open --label "autorelease: pending" \
+            --json headRefName,isCrossRepository \
+            --jq '[.[] | select((.isCrossRepository | not) and (.headRefName | startswith("release-please--")))][0].headRefName // empty')
+          if [ -z "$branch" ]; then
+            echo "no open release PR"
+            exit 0
+          fi
+          # The release branch may be older than the script, so run a copy.
+          cp .github/scripts/store-api-schema.sh "$RUNNER_TEMP/"
+          git switch "$branch"
+          "$RUNNER_TEMP/store-api-schema.sh" origin/main
+
   goreleaser:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
