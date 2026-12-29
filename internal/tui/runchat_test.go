@@ -33,6 +33,15 @@ func TestRunViewShowsAStepsConversation(t *testing.T) {
 		t.Fatalf("the log pane should show the conversation and offer the chat:\n%s", got)
 	}
 
+	// A step asking for a permission is not shown as running.
+	if err := s.SetSessionStatus(context.Background(), "conv-1", task.SessionBlocked); err != nil {
+		t.Fatalf("SetSessionStatus: %v", err)
+	}
+	m = drive(t, m, refreshMsg{})
+	if got := screen(m); !strings.Contains(got, "waiting for permission") {
+		t.Fatalf("the run view should say the step is asking:\n%s", got)
+	}
+
 	m = drive(t, m, enter())
 	if a := m.(app); a.mode != modeChat || a.chat.id != sess.ID || a.chat.takeover.set() {
 		t.Fatalf("mode=%v chat=%d takeover=%v, want the step's chat, watching", a.mode, a.chat.id, a.chat.takeover)

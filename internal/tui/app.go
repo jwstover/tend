@@ -3254,8 +3254,9 @@ func (a app) headerLine() string {
 		right = s.CountNum.Render(fmt.Sprintf("%d", len(a.workflows))) +
 			s.CountLabel.Render(" "+noun) + "  "
 	case a.mode == modeRun:
-		mark, style := runStateCell(s, a.rv.run.State)
-		right = style.Render(mark+" "+string(a.rv.run.State)) + "  "
+		said, state := a.rv.stateText()
+		mark, style := runStateCell(s, state)
+		right = style.Render(mark+" "+said) + "  "
 	case a.mode == modeSchedules:
 		noun := "schedules"
 		if len(a.sv.rows) == 1 {

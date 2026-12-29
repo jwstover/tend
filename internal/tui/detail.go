@@ -177,7 +177,7 @@ func renderDetail(t task.Task, children, blockers, blocking []task.Task, log []t
 			styles.Muted.Render(fmt.Sprintf("%d", len(runs))) + "\n")
 		waiting := false
 		for i, r := range runs {
-			mark, markStyle := runStateCell(styles, r.run.State)
+			mark, markStyle := runStateCell(styles, r.shown())
 			name, meta := runSummaryLine(styles, r, now, styles.DetailFaint)
 			b.WriteString("  " + styles.Muted.Render(fmt.Sprintf("[%d] ", i+1)) +
 				markStyle.Render(mark) + " " + styles.Link.Render(name) + "  " + meta + "\n")

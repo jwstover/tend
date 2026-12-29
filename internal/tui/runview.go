@@ -47,6 +47,9 @@ import (
 // runSummary is one run as the detail pane and picker show it: the row
 // plus the names and liveness facts that need extra reads to know.
 type runSummary struct {
+	// asking is that its current step is waiting for a permission.
+	asking bool
+
 	run      workflow.Run
 	workflow string            // the workflow's name; "" if it could not be read
 	step     string            // the current step's name; "" before the first step
@@ -66,6 +69,31 @@ type runSummary struct {
 
 // live reports whether the run is in a non-terminal state.
 func (r runSummary) live() bool { return !r.run.State.Terminal() }
+
+// shown is the state the run is drawn in: a running step that is asking for
+// a permission waits for the user as a gate does.
+func (r runSummary) shown() workflow.RunState {
+	if r.asking && r.run.State == workflow.RunRunning {
+		return workflow.RunWaitingReview
+	}
+	return r.run.State
+}
+
+// asking reports that the watched run's current step is waiting for a
+// permission.
+func (rv runView) asking() bool {
+	cur, ok := rv.current()
+	return ok && rv.run.State == workflow.RunRunning && rv.sessions[cur.ID].Status == task.SessionBlocked
+}
+
+// stateText is what the watched run is said to be doing, and the state its
+// glyph is drawn from.
+func (rv runView) stateText() (string, workflow.RunState) {
+	if rv.asking() {
+		return "waiting for permission", workflow.RunWaitingReview
+	}
+	return string(rv.run.State), rv.run.State
+}
 
 // runnerAlive asks tmux whether a run's runner session exists -- the same
 // seam sessionAlive is for interactive sessions, and a package-level var
@@ -110,6 +138,11 @@ func (a app) summarizeRuns(ctx context.Context, runs []workflow.Run) []runSummar
 		}
 		if run.State == workflow.RunRunning || run.State == workflow.RunWaitingReview {
 			s.runnerGone = runnerGone(run)
+		}
+		if s.stepRun != nil && run.State == workflow.RunRunning {
+			if sess, ok, err := a.stepSession(run.TaskID, s.stepRun.ID); err == nil && ok {
+				s.asking = sess.Status == task.SessionBlocked
+			}
 		}
 		out = append(out, s)
 	}
@@ -1477,7 +1510,7 @@ func (a app) runSidebarLines(width int) []string {
 		if selected {
 			gutter, gutterStyle = g.SelBar+" ", s.SelBar
 		}
-		mark, markStyle := runStateCell(s, r.run.State)
+		mark, markStyle := runStateCell(s, r.shown())
 		name := r.workflow
 		if name == "" {
 			name = "workflow"
@@ -1528,12 +1561,13 @@ func (a app) runStepsLines(width int) []string {
 	if name == "" {
 		name = "workflow"
 	}
-	mark, markStyle := runStateCell(s, rv.run.State)
+	said, state := rv.stateText()
+	mark, markStyle := runStateCell(s, state)
 	lines := []string{
 		"",
 		"  " + s.SubHeader.Render(fmt.Sprintf("RUN %d", rv.runID)) + s.Dimmed.Render(" · "+name),
 	}
-	status := markStyle.Render(mark) + " " + markStyle.Render(string(rv.run.State)) +
+	status := markStyle.Render(mark) + " " + markStyle.Render(said) +
 		s.Muted.Render(" · "+fmtElapsed(runElapsed(rv.run, now)))
 	if cur, ok := rv.current(); ok && !rv.run.State.Terminal() {
 		if mod := logModTime(cur.LogPath); !mod.IsZero() {
@@ -1585,8 +1619,9 @@ func (a app) runStepsLines(width int) []string {
 				meta += " · " + fmtElapsed(sr.EndedAt.Sub(sr.StartedAt))
 			}
 		case isCur:
-			glyph, st := runStateCell(s, rv.run.State)
-			meta, metaStyle = glyph+" "+string(rv.run.State)+" · "+fmtElapsed(now.Sub(sr.StartedAt)), st
+			said, state := rv.stateText()
+			glyph, st := runStateCell(s, state)
+			meta, metaStyle = glyph+" "+said+" · "+fmtElapsed(now.Sub(sr.StartedAt)), st
 		default:
 			meta, metaStyle = "unfinished", s.Muted
 		}
