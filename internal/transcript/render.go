@@ -53,8 +53,24 @@ func (r *Renderer) Line(line []byte) []string {
 		if seen {
 			return nil
 		}
+		var data struct {
+			Status string `json:"status"`
+		}
+		_ = json.Unmarshal(item.Data, &data)
+		what := item.Text
+		// The input says more than the agent's title for the call does.
+		var in struct {
+			Command string `json:"command"`
+			Path    string `json:"file_path"`
+		}
+		if json.Unmarshal(item.Input, &in) == nil && in.Command+in.Path != "" {
+			what = in.Command + in.Path
+		} else if data.Status == "pending" {
+			// The input may not have arrived: wait for a line that has it.
+			return nil
+		}
 		r.shown[item.ID] = 0
-		what := strings.Join(strings.Fields(item.Text), " ")
+		what = strings.Join(strings.Fields(what), " ")
 		if rs := []rune(what); len(rs) > 72 {
 			what = string(rs[:71]) + "…"
 		}
