@@ -7,7 +7,23 @@ package gen
 
 import (
 	"context"
+	"database/sql"
 )
+
+const adoptStepSession = `-- name: AdoptStepSession :execrows
+UPDATE agent_sessions SET agent = 'claude', prompted = 1
+WHERE id = ? AND agent = '' AND workflow_step_run_id IS NOT NULL AND tmux_session = '' AND host = ''
+`
+
+// A step session `claude -p` ran becomes one the daemon runs over ACP: the
+// same Claude session, which has had a prompt and so is resumed.
+func (q *Queries) AdoptStepSession(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.ExecContext(ctx, adoptStepSession, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
 
 const answerSessionPermission = `-- name: AnswerSessionPermission :execrows
 UPDATE session_permissions
@@ -88,24 +104,25 @@ func (q *Queries) CloseIdleSession(ctx context.Context, arg CloseIdleSessionPara
 const createAgentSession = `-- name: CreateAgentSession :one
 
 INSERT INTO agent_sessions (task_id, external_id, cwd, label, tmux_session, agent, model, mode,
-  started_by, holder, log_offset, start_request, status, status_updated_at)
-VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+  started_by, holder, log_offset, start_request, status, workflow_step_run_id, status_updated_at)
+VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
 RETURNING id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size
 `
 
 type CreateAgentSessionParams struct {
-	TaskID       int64
-	ExternalID   string
-	Cwd          string
-	Label        string
-	Agent        string
-	Model        string
-	Mode         string
-	StartedBy    string
-	Holder       string
-	LogOffset    int64
-	StartRequest string
-	Status       string
+	TaskID            int64
+	ExternalID        string
+	Cwd               string
+	Label             string
+	Agent             string
+	Model             string
+	Mode              string
+	StartedBy         string
+	Holder            string
+	LogOffset         int64
+	StartRequest      string
+	Status            string
+	WorkflowStepRunID sql.NullInt64
 }
 
 // Sessions the daemon runs over ACP (migration 00026).
@@ -123,6 +140,7 @@ func (q *Queries) CreateAgentSession(ctx context.Context, arg CreateAgentSession
 		arg.LogOffset,
 		arg.StartRequest,
 		arg.Status,
+		arg.WorkflowStepRunID,
 	)
 	var i AgentSession
 	err := row.Scan(
@@ -259,7 +277,7 @@ func (q *Queries) GetAgentSessionByStartRequest(ctx context.Context, startReques
 }
 
 const getOpenSessionPrompt = `-- name: GetOpenSessionPrompt :one
-SELECT id, session_id, device_id, request_id, body, state, cancel, created_at FROM session_prompts
+SELECT id, session_id, device_id, request_id, body, state, cancel, created_at, result FROM session_prompts
 WHERE session_id = ? AND state IN ('queued', 'taken') ORDER BY id LIMIT 1
 `
 
@@ -275,6 +293,7 @@ func (q *Queries) GetOpenSessionPrompt(ctx context.Context, sessionID int64) (Se
 		&i.State,
 		&i.Cancel,
 		&i.CreatedAt,
+		&i.Result,
 	)
 	return i, err
 }
@@ -331,7 +350,7 @@ func (q *Queries) GetSessionPermissionByRPC(ctx context.Context, arg GetSessionP
 }
 
 const getSessionPromptByRequest = `-- name: GetSessionPromptByRequest :one
-SELECT id, session_id, device_id, request_id, body, state, cancel, created_at FROM session_prompts WHERE device_id = ? AND request_id = ?
+SELECT id, session_id, device_id, request_id, body, state, cancel, created_at, result FROM session_prompts WHERE device_id = ? AND request_id = ?
 `
 
 type GetSessionPromptByRequestParams struct {
@@ -351,6 +370,7 @@ func (q *Queries) GetSessionPromptByRequest(ctx context.Context, arg GetSessionP
 		&i.State,
 		&i.Cancel,
 		&i.CreatedAt,
+		&i.Result,
 	)
 	return i, err
 }
@@ -578,6 +598,98 @@ func (q *Queries) ListOpenSessionPermissions(ctx context.Context, sessionID inte
 	return items, nil
 }
 
+const listSessionPrompts = `-- name: ListSessionPrompts :many
+SELECT id, session_id, device_id, request_id, body, state, cancel, created_at, result FROM session_prompts WHERE session_id = ? ORDER BY id
+`
+
+func (q *Queries) ListSessionPrompts(ctx context.Context, sessionID int64) ([]SessionPrompt, error) {
+	rows, err := q.db.QueryContext(ctx, listSessionPrompts, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SessionPrompt{}
+	for rows.Next() {
+		var i SessionPrompt
+		if err := rows.Scan(
+			&i.ID,
+			&i.SessionID,
+			&i.DeviceID,
+			&i.RequestID,
+			&i.Body,
+			&i.State,
+			&i.Cancel,
+			&i.CreatedAt,
+			&i.Result,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStepRunSessions = `-- name: ListStepRunSessions :many
+
+SELECT id, task_id, external_id, cwd, label, started_at, last_active_at, tmux_session, needs_recap, status, status_updated_at, workflow_step_run_id, host, agent, model, mode, started_by, holder, log_offset, error, prompted, unrecapped, ending, start_request, transcript_size FROM agent_sessions WHERE workflow_step_run_id = ? ORDER BY id
+`
+
+// Sessions that ran workflow steps (tend task #335).
+func (q *Queries) ListStepRunSessions(ctx context.Context, workflowStepRunID sql.NullInt64) ([]AgentSession, error) {
+	rows, err := q.db.QueryContext(ctx, listStepRunSessions, workflowStepRunID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentSession{}
+	for rows.Next() {
+		var i AgentSession
+		if err := rows.Scan(
+			&i.ID,
+			&i.TaskID,
+			&i.ExternalID,
+			&i.Cwd,
+			&i.Label,
+			&i.StartedAt,
+			&i.LastActiveAt,
+			&i.TmuxSession,
+			&i.NeedsRecap,
+			&i.Status,
+			&i.StatusUpdatedAt,
+			&i.WorkflowStepRunID,
+			&i.Host,
+			&i.Agent,
+			&i.Model,
+			&i.Mode,
+			&i.StartedBy,
+			&i.Holder,
+			&i.LogOffset,
+			&i.Error,
+			&i.Prompted,
+			&i.Unrecapped,
+			&i.Ending,
+			&i.StartRequest,
+			&i.TranscriptSize,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markSessionPrompted = `-- name: MarkSessionPrompted :exec
 UPDATE agent_sessions SET prompted = 1, last_active_at = datetime('now') WHERE id = ?
 `
@@ -742,6 +854,20 @@ func (q *Queries) SetSessionLogOffset(ctx context.Context, arg SetSessionLogOffs
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const setSessionPromptResult = `-- name: SetSessionPromptResult :exec
+UPDATE session_prompts SET result = ? WHERE id = ?
+`
+
+type SetSessionPromptResultParams struct {
+	Result string
+	ID     int64
+}
+
+func (q *Queries) SetSessionPromptResult(ctx context.Context, arg SetSessionPromptResultParams) error {
+	_, err := q.db.ExecContext(ctx, setSessionPromptResult, arg.Result, arg.ID)
+	return err
 }
 
 const setSessionPromptState = `-- name: SetSessionPromptState :execrows

@@ -117,6 +117,7 @@ type SessionPrompt struct {
 	State     string
 	Cancel    int64
 	CreatedAt string
+	Result    string
 }
 
 type SessionTranscript struct {
@@ -230,6 +231,7 @@ type WorkflowStep struct {
 	CreatedAt      string
 	UpdatedAt      string
 	AdvisorModel   string
+	Agent          string
 }
 
 type WorkflowStepRun struct {
@@ -254,6 +256,7 @@ type WorkflowStepRun struct {
 	OutputTokens        int64
 	CacheCreationTokens int64
 	CacheReadTokens     int64
+	Agent               string
 }
 
 type WorkflowStepRunEvent struct {

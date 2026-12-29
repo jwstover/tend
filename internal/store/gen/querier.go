@@ -14,6 +14,9 @@ type Querier interface {
 	// rather than a constraint error: SetDependencies re-adds the survivors.
 	AddDependency(ctx context.Context, arg AddDependencyParams) error
 	AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams) error
+	// A step session `claude -p` ran becomes one the daemon runs over ACP: the
+	// same Claude session, which has had a prompt and so is resumed.
+	AdoptStepSession(ctx context.Context, id int64) (int64, error)
 	AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams) (int64, error)
 	AnswerSessionPermission(ctx context.Context, arg AnswerSessionPermissionParams) (int64, error)
 	// Appends text as a new paragraph: an empty body just becomes the text,
@@ -212,6 +215,7 @@ type Querier interface {
 	ListRuns(ctx context.Context) ([]WorkflowRun, error)
 	ListRunsForTask(ctx context.Context, taskID int64) ([]WorkflowRun, error)
 	ListSchedules(ctx context.Context) ([]Schedule, error)
+	ListSessionPrompts(ctx context.Context, sessionID int64) ([]SessionPrompt, error)
 	// Ordered oldest-first so a caller building a per-task map ends up with
 	// the most-recently-active session's status per task (plan section 8.4).
 	ListSessionStatuses(ctx context.Context) ([]ListSessionStatusesRow, error)
@@ -229,6 +233,8 @@ type Querier interface {
 	// ended (a session that already reported ended has nothing to poll).
 	ListSessionsWithTmux(ctx context.Context) ([]AgentSession, error)
 	ListStepRunEvents(ctx context.Context, stepRunID int64) ([]WorkflowStepRunEvent, error)
+	// Sessions that ran workflow steps (tend task #335).
+	ListStepRunSessions(ctx context.Context, workflowStepRunID sql.NullInt64) ([]AgentSession, error)
 	ListStepRunsForRun(ctx context.Context, runID int64) ([]WorkflowStepRun, error)
 	ListSteps(ctx context.Context, workflowID int64) ([]WorkflowStep, error)
 	ListTags(ctx context.Context) ([]Tag, error)
@@ -315,6 +321,7 @@ type Querier interface {
 	SetSessionLabelByID(ctx context.Context, arg SetSessionLabelByIDParams) error
 	SetSessionLogOffset(ctx context.Context, arg SetSessionLogOffsetParams) (int64, error)
 	SetSessionNeedsRecap(ctx context.Context, arg SetSessionNeedsRecapParams) error
+	SetSessionPromptResult(ctx context.Context, arg SetSessionPromptResultParams) error
 	SetSessionPromptState(ctx context.Context, arg SetSessionPromptStateParams) (int64, error)
 	// status_updated_at uses strftime with %f (millisecond precision), not
 	// plain datetime('now') (whole-second precision), because it doubles as
@@ -337,6 +344,7 @@ type Querier interface {
 	SetSessionWorkingIfUnchanged(ctx context.Context, arg SetSessionWorkingIfUnchangedParams) (int64, error)
 	SetSetting(ctx context.Context, arg SetSettingParams) error
 	SetStepAdvisorModel(ctx context.Context, arg SetStepAdvisorModelParams) error
+	SetStepAgent(ctx context.Context, arg SetStepAgentParams) error
 	SetStepKind(ctx context.Context, arg SetStepKindParams) error
 	SetStepModel(ctx context.Context, arg SetStepModelParams) error
 	SetStepPermissionMode(ctx context.Context, arg SetStepPermissionModeParams) error

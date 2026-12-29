@@ -147,6 +147,30 @@ type SessionPrompt struct {
 	State     PromptState
 	// Cancel asks for the turn to be interrupted.
 	Cancel bool
+	// Result is how the turn ended, nil while it has not, or when it was
+	// cut off with its agent.
+	Result *TurnResult
+}
+
+// TurnResult is how a turn of an agent's ended.
+type TurnResult struct {
+	// StopReason is why the agent stopped, "" when it answered with Error.
+	StopReason string `json:"stop_reason,omitempty"`
+	// Text is what it said last.
+	Text string `json:"text,omitempty"`
+	// Denials counts the tool calls it was refused.
+	Denials int    `json:"denials,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// StepTranscript is the saved conversation of one session that ran a
+// workflow step.
+type StepTranscript struct {
+	Path       string
+	ExternalID string
+	// Adopted says `claude -p` started the session, so that its step's
+	// stream-json log holds its earlier turns.
+	Adopted bool
 }
 
 // PermissionOption is one way to answer a permission request.

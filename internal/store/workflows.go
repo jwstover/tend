@@ -155,7 +155,7 @@ func (s *Store) DuplicateWorkflow(ctx context.Context, id int64, newName string)
 			copied, err := q.CreateStepFull(ctx, gen.CreateStepFullParams{
 				WorkflowID: dst.ID, Name: st.Name, Kind: st.Kind, PromptMd: st.PromptMd,
 				Model: st.Model, PermissionMode: st.PermissionMode, AdvisorModel: st.AdvisorModel,
-				SortOrder: st.SortOrder,
+				SortOrder: st.SortOrder, Agent: st.Agent,
 			})
 			if err != nil {
 				return fmt.Errorf("copying step %d: %w", st.ID, err)
@@ -248,7 +248,8 @@ func (s *Store) UpdateStep(ctx context.Context, st workflow.Step) error {
 	}
 	if err := s.q.UpdateStep(ctx, gen.UpdateStepParams{
 		Name: n, Kind: string(st.Kind), PromptMd: st.PromptMD,
-		Model: st.Model, PermissionMode: st.PermissionMode, AdvisorModel: st.AdvisorModel, ID: st.ID,
+		Model: st.Model, PermissionMode: st.PermissionMode, AdvisorModel: st.AdvisorModel,
+		Agent: workflow.AgentOrDefault(st.Agent), ID: st.ID,
 	}); err != nil {
 		return fmt.Errorf("updating step %d: %w", st.ID, err)
 	}
@@ -293,6 +294,14 @@ func (s *Store) SetStepModel(ctx context.Context, id int64, model string) error 
 func (s *Store) SetStepPermissionMode(ctx context.Context, id int64, mode string) error {
 	if err := s.q.SetStepPermissionMode(ctx, gen.SetStepPermissionModeParams{PermissionMode: mode, ID: id}); err != nil {
 		return fmt.Errorf("setting step %d permission mode: %w", id, err)
+	}
+	return nil
+}
+
+// SetStepAgent changes the agent a step runs on; "" means Claude.
+func (s *Store) SetStepAgent(ctx context.Context, id int64, agent string) error {
+	if err := s.q.SetStepAgent(ctx, gen.SetStepAgentParams{Agent: workflow.AgentOrDefault(agent), ID: id}); err != nil {
+		return fmt.Errorf("setting step %d agent: %w", id, err)
 	}
 	return nil
 }
@@ -584,7 +593,7 @@ func (s *Store) CreateStepRun(ctx context.Context, sr workflow.StepRun) (workflo
 			RunID: sr.RunID, StepID: sr.StepID, SessionExternalID: sr.SessionExternalID,
 			PromptRendered: sr.PromptRendered, SystemPrompt: sr.SystemPrompt,
 			Model: sr.Model, PermissionMode: sr.PermissionMode, AdvisorModel: sr.AdvisorModel,
-			Input: sr.Input, Feedback: sr.Feedback,
+			Input: sr.Input, Feedback: sr.Feedback, Agent: workflow.AgentOrDefault(sr.Agent),
 		})
 		if err != nil {
 			return fmt.Errorf("creating step run of step %d in run %d: %w", sr.StepID, sr.RunID, err)
@@ -719,9 +728,10 @@ func (s *Store) SetStepRunSession(ctx context.Context, id int64, externalID stri
 // failed step so the attempt runs with what the step definition says now
 // -- a step that failed on denied tool calls is fixed by giving it a
 // permission mode, and the fix has to reach the retry.
-func (s *Store) SetStepRunSettings(ctx context.Context, id int64, model, permissionMode, advisorModel string) error {
+func (s *Store) SetStepRunSettings(ctx context.Context, id int64, agent, model, permissionMode, advisorModel string) error {
 	if err := s.q.SetStepRunSettings(ctx, gen.SetStepRunSettingsParams{
-		Model: model, PermissionMode: permissionMode, AdvisorModel: advisorModel, ID: id,
+		Model: model, PermissionMode: permissionMode, AdvisorModel: advisorModel,
+		Agent: workflow.AgentOrDefault(agent), ID: id,
 	}); err != nil {
 		return fmt.Errorf("setting step run %d settings: %w", id, err)
 	}
@@ -871,7 +881,7 @@ func stepToDomain(row gen.WorkflowStep) (workflow.Step, error) {
 	return workflow.Step{
 		ID: row.ID, WorkflowID: row.WorkflowID, Name: row.Name, Kind: workflow.StepKind(row.Kind),
 		PromptMD: row.PromptMd, Model: row.Model, PermissionMode: row.PermissionMode, AdvisorModel: row.AdvisorModel,
-		SortOrder: row.SortOrder, CreatedAt: created, UpdatedAt: updated,
+		Agent: row.Agent, SortOrder: row.SortOrder, CreatedAt: created, UpdatedAt: updated,
 	}, nil
 }
 
@@ -923,7 +933,7 @@ func stepRunToDomain(row gen.WorkflowStepRun) (workflow.StepRun, error) {
 		ID: row.ID, RunID: row.RunID, StepID: row.StepID, Iteration: row.Iteration,
 		SessionExternalID: row.SessionExternalID, PromptRendered: row.PromptRendered, SystemPrompt: row.SystemPrompt,
 		Model: row.Model, PermissionMode: row.PermissionMode, AdvisorModel: row.AdvisorModel,
-		Input: row.Input, Feedback: row.Feedback,
+		Agent: row.Agent, Input: row.Input, Feedback: row.Feedback,
 		Outcome: row.Outcome, Deliverable: row.Deliverable, LogPath: row.LogPath,
 		Usage: usage.Tokens{
 			Input:         row.InputTokens,

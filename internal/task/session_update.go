@@ -16,6 +16,8 @@ type SessionUpdate struct {
 	// Prompt moves a prompt on.
 	Prompt      int64
 	PromptState PromptState
+	// Result is how Prompt's turn ended.
+	Result *TurnResult
 	// Turn counts a turn the agent has finished taking a prompt for.
 	Turn bool
 	// Permission is a new request.

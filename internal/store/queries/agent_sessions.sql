@@ -2,8 +2,8 @@
 
 -- name: CreateAgentSession :one
 INSERT INTO agent_sessions (task_id, external_id, cwd, label, tmux_session, agent, model, mode,
-  started_by, holder, log_offset, start_request, status, status_updated_at)
-VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
+  started_by, holder, log_offset, start_request, status, workflow_step_run_id, status_updated_at)
+VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%d %H:%M:%f', 'now'))
 RETURNING *;
 
 -- name: GetAgentSession :one
@@ -145,3 +145,20 @@ WHERE id = ? AND answered_at IS NULL;
 UPDATE session_permissions
 SET option_id = 'cancelled', answered_at = datetime('now')
 WHERE session_id = ? AND answered_at IS NULL;
+
+-- Sessions that ran workflow steps (tend task #335).
+
+-- name: ListStepRunSessions :many
+SELECT * FROM agent_sessions WHERE workflow_step_run_id = ? ORDER BY id;
+
+-- name: ListSessionPrompts :many
+SELECT * FROM session_prompts WHERE session_id = ? ORDER BY id;
+
+-- name: SetSessionPromptResult :exec
+UPDATE session_prompts SET result = ? WHERE id = ?;
+
+-- name: AdoptStepSession :execrows
+-- A step session `claude -p` ran becomes one the daemon runs over ACP: the
+-- same Claude session, which has had a prompt and so is resumed.
+UPDATE agent_sessions SET agent = 'claude', prompted = 1
+WHERE id = ? AND agent = '' AND workflow_step_run_id IS NOT NULL AND tmux_session = '' AND host = '';

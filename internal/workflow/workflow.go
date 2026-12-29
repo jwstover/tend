@@ -167,6 +167,8 @@ type Step struct {
 	Model          string
 	PermissionMode string
 	AdvisorModel   string
+	// Agent runs an agent step; "" reads as AgentClaude.
+	Agent     string
 	SortOrder      int64
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
@@ -235,6 +237,7 @@ type StepRun struct {
 	Model             string
 	PermissionMode    string
 	AdvisorModel      string
+	Agent             string
 	Input             string
 	Feedback          string
 	Outcome           string

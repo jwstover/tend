@@ -89,7 +89,7 @@ type Store interface {
 	FinishStepRun(ctx context.Context, id int64, outcome, deliverable string) error
 	SetStepRunLogPath(ctx context.Context, id int64, path string) error
 	SetStepRunSession(ctx context.Context, id int64, externalID string) error
-	SetStepRunSettings(ctx context.Context, id int64, model, permissionMode, advisorModel string) error
+	SetStepRunSettings(ctx context.Context, id int64, agent, model, permissionMode, advisorModel string) error
 	SetStepRunUsage(ctx context.Context, id int64, t usage.Tokens) error
 	AddStepRunEvents(ctx context.Context, stepRunID int64, evs []workflow.StepEvent) error
 
@@ -702,15 +702,16 @@ func (r *Runner) recordUsage(ctx context.Context, sr workflow.StepRun) error {
 // run again, and the most common fix for a failed step (give it the
 // permission mode it was denied without) lives on the step.
 func (r *Runner) refreshSettings(ctx context.Context, run workflow.Run, step workflow.Step, sr workflow.StepRun) (workflow.StepRun, error) {
-	if sr.Model == step.Model && sr.PermissionMode == step.PermissionMode && sr.AdvisorModel == step.AdvisorModel {
+	agentName := workflow.AgentOrDefault(step.Agent)
+	if workflow.AgentOrDefault(sr.Agent) == agentName && sr.Model == step.Model && sr.PermissionMode == step.PermissionMode && sr.AdvisorModel == step.AdvisorModel {
 		return sr, nil
 	}
-	if err := r.Store.SetStepRunSettings(ctx, sr.ID, step.Model, step.PermissionMode, step.AdvisorModel); err != nil {
+	if err := r.Store.SetStepRunSettings(ctx, sr.ID, agentName, step.Model, step.PermissionMode, step.AdvisorModel); err != nil {
 		return workflow.StepRun{}, err
 	}
-	r.logf("run %d: step %q now runs with model %q, permission mode %q and advisor %q", run.ID, step.Name,
+	r.logf("run %d: step %q now runs on %s with model %q, permission mode %q and advisor %q", run.ID, step.Name, agentName,
 		orInherit(step.Model), orInherit(step.PermissionMode), orInherit(step.AdvisorModel))
-	sr.Model, sr.PermissionMode, sr.AdvisorModel = step.Model, step.PermissionMode, step.AdvisorModel
+	sr.Agent, sr.Model, sr.PermissionMode, sr.AdvisorModel = agentName, step.Model, step.PermissionMode, step.AdvisorModel
 	return sr, nil
 }
 
