@@ -90,6 +90,9 @@ type event struct {
 	rpcID string
 }
 
+// recapping reports whether the turn under way is tend asking for a recap.
+func (c *conversation) recapping() bool { return strings.HasPrefix(c.turn, keyRecap) }
+
 // apply folds one record in and says what it meant.
 func (c *conversation) apply(rec holder.Record) []event {
 	c.next = rec.Next
@@ -136,8 +139,6 @@ func (c *conversation) toAgent(key string, line []byte) []event {
 }
 
 func (c *conversation) fromAgent(line []byte) []event {
-	// Most lines are streamed text and tool output, which only matter
-	// during a recap: they are not worth parsing otherwise.
 	m, err := acp.Parse(line)
 	if err != nil {
 		return nil
@@ -200,7 +201,7 @@ func (c *conversation) notification(m acp.Message) []event {
 		switch u.SessionUpdate {
 		case acp.UpdateMessageChunk:
 			var content acp.Content
-			if strings.HasPrefix(c.turn, keyRecap) && c.text.Len() < maxRecapText &&
+			if c.recapping() && c.text.Len() < maxRecapText &&
 				json.Unmarshal(u.Content, &content) == nil {
 				c.text.WriteString(content.Text)
 			}
@@ -235,7 +236,7 @@ func compact(raw json.RawMessage) string {
 	return out.String()
 }
 
-// setup reads the answer of session/new or session/resume.
+// setupResult reads the answer of session/new or session/resume.
 func (c *conversation) setupResult(key string) (acp.SetupResult, bool) {
 	var r acp.SetupResult
 	rep, ok := c.reply[key]

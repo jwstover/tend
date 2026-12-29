@@ -493,6 +493,20 @@ func TestIdleCloseAndResumeByPrompt(t *testing.T) {
 	}
 }
 
+// The recap an idle session is asked for is not activity: the session closes
+// once it is in, not another idle time later.
+func TestIdleCloseFollowsTheRecap(t *testing.T) {
+	const idle = 3 * time.Second
+	r := newRig(t, idle.String())
+	r.start("one", "say hi")
+	r.eventually("the recap", func() bool { return len(r.recaps()) == 1 })
+	recapped := time.Now()
+	r.eventually("the idle close", func() bool { return r.holders() == 0 })
+	if took := time.Since(recapped); took >= idle {
+		t.Errorf("closed %v after the recap", took)
+	}
+}
+
 func TestKillingTheDaemon(t *testing.T) {
 	t.Run("mid-start", func(t *testing.T) {
 		r := newRig(t, "")

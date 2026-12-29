@@ -151,10 +151,14 @@ func (d *driver) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case rec := <-records:
+			recap := d.conv.recapping()
 			events := d.conv.apply(rec)
 			d.record(ctx, rec)
 			if len(events) > 0 {
-				d.active = time.Now()
+				// tend's own recap does not make an idle session active.
+				if !recap && !d.conv.recapping() {
+					d.active = time.Now()
+				}
 				if err := d.save(ctx, rec.Next, events); err != nil {
 					over = d.saveFailed(ctx, err)
 					continue
@@ -260,7 +264,7 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 			d.turnDone(e.key, &u)
 			changed = true
 		case evPermission:
-			if strings.HasPrefix(d.conv.turn, keyRecap) {
+			if d.conv.recapping() {
 				continue // refused without asking
 			}
 			u.Permission, changed = permissionOf(e.rpcID, d.conv.permissions[e.rpcID]), true
@@ -448,7 +452,7 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		return false
 	}
 	switch turn := d.conv.turn; {
-	case strings.HasPrefix(turn, keyRecap):
+	case d.conv.recapping():
 		if d.recapSince.IsZero() {
 			d.recapSince = time.Now()
 		}
@@ -624,7 +628,7 @@ func (d *driver) answer(ctx context.Context) error {
 		if d.inflight[key] {
 			continue
 		}
-		if strings.HasPrefix(d.conv.turn, keyRecap) {
+		if d.conv.recapping() {
 			d.respond(key, p.rawID, acp.Cancelled())
 			continue
 		}
