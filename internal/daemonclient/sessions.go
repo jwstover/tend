@@ -72,6 +72,12 @@ func (s *Sessions) Stop(ctx context.Context, id int64) error {
 		api.SessionActionParams{RequestID: NewRequestID(), SessionID: sessionID(id)}, nil)
 }
 
+// StopBackground stops the commands the agent left running.
+func (s *Sessions) StopBackground(ctx context.Context, id int64) error {
+	return s.quick.call(ctx, api.MethodSessionStopBackground,
+		api.SessionActionParams{RequestID: NewRequestID(), SessionID: sessionID(id)}, nil)
+}
+
 // Answer answers the permission request with the database id permission.
 // One someone else answered first is refused with already_answered, naming
 // the answer.

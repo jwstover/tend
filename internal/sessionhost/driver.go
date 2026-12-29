@@ -53,6 +53,7 @@ type driver struct {
 
 	kick    chan struct{}
 	changes chan *options
+	stops   chan string   // asks to stop what is left running
 	ready   chan struct{} // closed once the session is ready, or cannot be
 	gone    chan struct{} // closed when the driver has stopped
 	err     error         // why it could not be; read after ready
@@ -67,6 +68,7 @@ type driver struct {
 	inflight   map[string]bool
 	isReady    bool
 	changing   *options
+	stopAsked  []string  // requests to stop what is left running, not yet sent
 	active     time.Time // when something last happened
 	recapSince time.Time
 	// When waiting on the agent began: to be ready, to answer a change of
@@ -180,6 +182,11 @@ func (d *driver) run(ctx context.Context) {
 			}
 			d.changing, d.changeSince = c, time.Now()
 			over = d.step(ctx)
+		case key := <-d.stops:
+			d.stopAsked = append(d.stopAsked, key)
+			if d.conv.next >= d.until {
+				over = d.step(ctx)
+			}
 		case <-d.kick:
 			if d.conv.next >= d.until {
 				over = d.step(ctx)
@@ -232,10 +239,12 @@ func (d *driver) status() task.SessionStatus {
 	switch {
 	case !d.isReady:
 		return task.SessionStarting
-	case strings.HasPrefix(d.conv.turn, keyPrompt):
-		if len(d.conv.permissions) > 0 {
-			return task.SessionBlocked
-		}
+	case strings.HasPrefix(d.conv.turn, keyRecap):
+		return task.SessionIdle
+	// An agent can ask with no prompt open, working of its own accord.
+	case len(d.conv.permissions) > 0:
+		return task.SessionBlocked
+	case strings.HasPrefix(d.conv.turn, keyPrompt), d.conv.working():
 		return task.SessionWorking
 	}
 	return task.SessionIdle
@@ -264,7 +273,7 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 				continue // refused without asking
 			}
 			u.Permission, changed = permissionOf(e.rpcID, d.conv.permissions[e.rpcID]), true
-		case evAnswered:
+		case evAnswered, evBackground:
 			changed = true
 		case evWithdrawn:
 			u.Withdrawn, changed = e.rpcID, true
@@ -426,6 +435,14 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		d.log.error("answering the agent", err)
 		return false
 	}
+	// What is left running is stopped when asked, and when the session is.
+	if sess.Ending {
+		d.stopBackground(sess, "end")
+	}
+	for _, key := range d.stopAsked {
+		d.stopBackground(sess, key)
+	}
+	d.stopAsked = nil
 	// A change under way holds back a prompt, never an interrupt or a stop.
 	if d.changing != nil {
 		switch {
@@ -476,7 +493,10 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		return true
 	}
 	d.recapSince = time.Time{}
-	idle := !open && d.changing == nil && len(d.conv.permissions) == 0 && time.Since(d.active) >= d.h.idleAfter
+	// An agent with something left running is not idle: letting go of it
+	// would kill that.
+	idle := !open && d.changing == nil && len(d.conv.permissions) == 0 && len(d.conv.background) == 0 &&
+		time.Since(d.active) >= d.h.idleAfter
 	switch {
 	case sess.Ending || idle:
 		key := keyRecap + d.conv.lastPrompt
@@ -643,6 +663,17 @@ func (d *driver) answer(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// stopBackground asks the agent to stop what it has left running. asked
+// sets one asking apart from another, so that a stop can be tried again.
+func (d *driver) stopBackground(sess task.Session, asked string) {
+	for id, t := range d.conv.background {
+		if t.canStop {
+			d.request(keyStopBg+asked+":"+id, acp.MethodStopTask,
+				acp.StopTaskParams{SessionID: sess.ExternalID, AsyncTaskID: id})
+		}
+	}
 }
 
 // cancelTurn interrupts the agent, and withdraws what it waits on.

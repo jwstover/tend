@@ -42,6 +42,9 @@ type Translator struct {
 	turn  string // the key of the prompt not yet answered
 	text  *openText
 	tools map[string]*tool // by the agent's tool call id
+	// working are the background tasks that are the agent itself, at work
+	// with no prompt open.
+	working map[string]bool
 }
 
 // openText is a message the agent is still writing.
@@ -59,7 +62,7 @@ type tool struct {
 
 // New translates the log of the holder called name.
 func New(name string) *Translator {
-	return &Translator{name: name, tools: map[string]*tool{}}
+	return &Translator{name: name, tools: map[string]*tool{}, working: map[string]bool{}}
 }
 
 // message is what the translator reads of a JSON-RPC message.
@@ -235,6 +238,23 @@ func (a *apply) update(m message, line []byte) {
 	case "plan":
 		// An agent sends the whole plan each time, so one item a turn.
 		a.add(api.TranscriptItem{ID: a.t.name + ":plan:" + a.t.turn, Kind: api.TranscriptPlan, Data: encode(without(update, "sessionUpdate"))})
+	case "async_task_spawned":
+		id, _ := update["asyncTaskId"].(string)
+		if update["taskType"] == "turn" {
+			a.t.working[id] = true
+		}
+		a.other(rawOf(line))
+	case "async_task_state_update":
+		// What the agent said of its own accord is whole once it stops; no
+		// turn ends to say so.
+		id, _ := update["asyncTaskId"].(string)
+		if state, _ := update["state"].(string); a.t.working[id] && state != "running" && state != "stopping" {
+			delete(a.t.working, id)
+			if a.t.turn == "" {
+				a.flush()
+			}
+		}
+		a.other(rawOf(line))
 	case "usage_update":
 		a.add(api.TranscriptItem{ID: a.t.name + ":usage:" + a.t.turn, Kind: api.TranscriptUsage, Data: encode(without(update, "sessionUpdate"))})
 	default:
@@ -281,7 +301,7 @@ func (a *apply) tool(update map[string]any, line []byte) {
 		}
 		// One that does not end the call is kept as it came: rewriting the
 		// whole call for every piece would grow without bound.
-		if status, _ := update["status"].(string); !over(status) {
+		if status, _ := update["status"].(string); !over(status) && update["sessionUpdate"] != "tool_call" {
 			a.other(rawOf(line))
 			return
 		}

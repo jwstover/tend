@@ -29,6 +29,7 @@ const (
 	keyAnswer  = "a:" // + the agent's request id
 	keyOption  = "o:" // + request + ":model" or ":mode"
 	keyRefused = "x:" // + the agent's request id
+	keyStopBg  = "b:" // + what asked for it + ":" + the background task id
 )
 
 // maxRecapText bounds what is kept of an agent's recap.
@@ -53,6 +54,8 @@ type conversation struct {
 	permissions map[string]permission
 	// unsupported are its other requests, which are refused.
 	unsupported map[string]json.RawMessage
+	// background are the tasks the agent has left running, by id.
+	background map[string]backgroundTask
 	// turn is the key of the prompt the agent has not answered, "" with none.
 	turn       string
 	lastPrompt string // the id of the last prompt sent, for the recap's key
@@ -66,8 +69,23 @@ func newConversation() *conversation {
 	return &conversation{
 		sent: map[string]string{}, reply: map[string]reply{},
 		config: map[string]acp.ConfigOption{}, permissions: map[string]permission{},
-		unsupported: map[string]json.RawMessage{},
+		unsupported: map[string]json.RawMessage{}, background: map[string]backgroundTask{},
 	}
+}
+
+type backgroundTask struct {
+	turn    bool // the agent itself, working with no prompt open
+	canStop bool
+}
+
+// working reports whether the agent is at work of its own accord.
+func (c *conversation) working() bool {
+	for _, t := range c.background {
+		if t.turn {
+			return true
+		}
+	}
+	return false
 }
 
 type eventKind int
@@ -82,6 +100,7 @@ const (
 	evConfig                           // the config options changed
 	evUnsupported                      // a request of the agent's tend does not do
 	evEnded                            // the session is over
+	evBackground                       // what is left running changed
 )
 
 type event struct {
@@ -203,6 +222,16 @@ func (c *conversation) notification(m acp.Message) []event {
 			if strings.HasPrefix(c.turn, keyRecap) && c.text.Len() < maxRecapText &&
 				json.Unmarshal(u.Content, &content) == nil {
 				c.text.WriteString(content.Text)
+			}
+		case acp.UpdateTaskSpawned:
+			if u.AsyncTaskID != "" {
+				c.background[u.AsyncTaskID] = backgroundTask{turn: u.TaskType == acp.TaskTypeTurn, canStop: u.CanStop}
+				return []event{{kind: evBackground}}
+			}
+		case acp.UpdateTaskState:
+			if _, ok := c.background[u.AsyncTaskID]; ok && acp.TaskOver(u.State) {
+				delete(c.background, u.AsyncTaskID)
+				return []event{{kind: evBackground}}
 			}
 		case acp.UpdateMode:
 			if o, ok := c.config[acp.OptionMode]; ok && u.CurrentModeID != "" && u.CurrentModeID != o.CurrentValue {

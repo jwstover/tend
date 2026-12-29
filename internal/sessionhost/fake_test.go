@@ -159,6 +159,7 @@ func runFake() {
 				SessionID, ConfigID, Value string
 				Prompt                     []struct{ Text string }
 				MCPServers                 []struct{ Name string }
+				AsyncTaskID                string
 				SystemPrompt               json.RawMessage
 			}
 			Result struct {
@@ -228,6 +229,14 @@ func runFake() {
 				<-f.cancelled
 			}
 			go f.turn(m.ID, text)
+		case "_session/async_task/stop":
+			record("stops.txt", p.AsyncTaskID)
+			if flag("refuse-stop") {
+				f.reply(m.ID, map[string]any{"stopped": false})
+				continue
+			}
+			f.update(map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": p.AsyncTaskID, "state": "stopped"})
+			f.reply(m.ID, map[string]any{"stopped": true})
 		case "session/cancel":
 			record("cancels.txt", "cancel")
 			if flag("ignore-cancel") {
@@ -244,6 +253,22 @@ func (f *fake) turn(id json.RawMessage, text string) {
 	word, rest, _ := strings.Cut(text, " ")
 	stop := "end_turn"
 	switch word {
+	case "background": // leaves a command running after the turn
+		f.spawn("bg-1", "shell")
+		f.chunk("left it running")
+	case "autonomous": // works on after the turn, and asks
+		f.reply(id, map[string]any{"stopReason": stop})
+		time.Sleep(200 * time.Millisecond)
+		f.spawn("turn-1", "turn")
+		f.chunk("on my own ")
+		f.send(rpc{ID: json.RawMessage(`99`), Method: "session/request_permission", Params: json.RawMessage(
+			`{"toolCall":{"toolCallId":"a","title":"by itself"},"options":[{"optionId":"allow","name":"Yes","kind":"allow_once"}]}`)})
+		<-f.answers
+		for !flag("done") {
+			time.Sleep(20 * time.Millisecond)
+		}
+		f.update(map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "turn-1", "state": "completed"})
+		return
 	case "exit":
 		os.Exit(3)
 	case "slow":
@@ -320,6 +345,11 @@ func (f *fake) piece(id, text string) {
 func (f *fake) update(u map[string]any) {
 	params, _ := json.Marshal(map[string]any{"update": u})
 	f.send(rpc{Method: "session/update", Params: params})
+}
+
+func (f *fake) spawn(id, kind string) {
+	f.update(map[string]any{"sessionUpdate": "async_task_spawned", "asyncTaskId": id, "taskType": kind,
+		"name": "a " + kind, "canStop": true, "toolCallId": "t-" + id})
 }
 
 func (f *fake) reply(id json.RawMessage, result any) { f.send(rpc{ID: id, Result: result}) }

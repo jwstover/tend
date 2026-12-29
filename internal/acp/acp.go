@@ -26,6 +26,10 @@ const (
 	MethodUpdate        = "session/update"
 	MethodAuthStatus    = "auth/status_update"
 	MethodCancelRequest = "$/cancel_request"
+
+	// MethodStopTask stops work an agent left running (AIR's asyncTasks
+	// extension, which both adapters have).
+	MethodStopTask = "_session/async_task/stop"
 )
 
 // The error codes tend tells apart.
@@ -126,12 +130,22 @@ func line(m Message, params, result any) ([]byte, error) {
 
 // Initialize are the parameters of initialize. tend offers an agent no
 // files and no terminal: it works on the machine itself.
+//
+// It does ask to be told of commands left running after a turn, so that
+// they can be stopped, and for a command's output: a client of that
+// extension is sent none unless it says so.
 func Initialize() any {
 	return map[string]any{
 		"protocolVersion": Version,
 		"clientCapabilities": map[string]any{
 			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
 			"terminal": false,
+			"_meta": map[string]any{
+				"jetbrains": map[string]any{"air": map[string]any{
+					"version": 1, "capabilities": []string{"asyncTasks"},
+				}},
+				"terminal_output_delta": true,
+			},
 		},
 	}
 }
@@ -245,6 +259,14 @@ type UpdateParams struct {
 		CurrentModeID string          `json:"currentModeId"`
 		ConfigOptions []ConfigOption  `json:"configOptions"`
 		Content       json.RawMessage `json:"content"`
+
+		// Of a background task: see UpdateTaskSpawned.
+		AsyncTaskID string `json:"asyncTaskId"`
+		TaskType    string `json:"taskType"`
+		Name        string `json:"name"`
+		ToolCallID  string `json:"toolCallId"`
+		State       string `json:"state"`
+		CanStop     bool   `json:"canStop"`
 	} `json:"update"`
 }
 
@@ -253,7 +275,23 @@ const (
 	UpdateMessageChunk = "agent_message_chunk"
 	UpdateMode         = "current_mode_update"
 	UpdateConfig       = "config_option_update"
+	UpdateTaskSpawned  = "async_task_spawned"
+	UpdateTaskState    = "async_task_state_update"
 )
+
+// TaskTypeTurn is a background task that is the agent itself, working with
+// no prompt open (Claude does, when a background command ends). Any other
+// is a command.
+const TaskTypeTurn = "turn"
+
+// TaskOver reports whether a background task in this state has ended.
+func TaskOver(state string) bool { return state != "running" && state != "stopping" }
+
+// StopTaskParams are the parameters of MethodStopTask.
+type StopTaskParams struct {
+	SessionID   string `json:"sessionId"`
+	AsyncTaskID string `json:"asyncTaskId"`
+}
 
 // AuthStatusParams are the parameters of auth/status_update.
 type AuthStatusParams struct {
