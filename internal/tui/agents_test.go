@@ -485,8 +485,13 @@ func TestAgentsViewDaemonSession(t *testing.T) {
 	m = enterAgents(t, m)
 
 	m = drive(t, m, keyPress('r'))
-	if a := m.(app); a.status.text != daemonSessionText {
-		t.Errorf("status after r = %q, want %q", a.status.text, daemonSessionText)
+	if a := m.(app); a.mode != modeChat || a.chat.id != sess.ID {
+		t.Fatalf("after r: mode %v, chat %d; want the chat view on %d", a.mode, a.chat.id, sess.ID)
+	}
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = drive(t, m, keyPress('q'))
+	if a := m.(app); a.mode != modeAgents {
+		t.Fatalf("mode after leaving the chat = %v, want the agents view", a.mode)
 	}
 
 	m = drive(t, m, keyPress('d'))

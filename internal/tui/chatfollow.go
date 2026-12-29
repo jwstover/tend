@@ -1,0 +1,136 @@
+package tui
+
+// Following a session's transcript. One goroutine reads the stream and owns
+// the conversation it folds; what it hands the update loop is a copy of the
+// items, the latest one only, so a fast stream never queues up redraws.
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/jwstover/tend/internal/api"
+	"github.com/jwstover/tend/internal/transcript"
+)
+
+// chatRedrawEvery is the most often a streaming conversation is redrawn.
+const chatRedrawEvery = 50 * time.Millisecond
+
+type chatFollow struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	conv   *transcript.Conversation // the reader goroutine's while it runs
+
+	updates chan []api.TranscriptItem
+	ended   chan error
+	// Both are touched only by next, one call at a time.
+	last time.Time
+	// done and holder are set from Update once the stream is over: a
+	// session with another holder since has been resumed.
+	done   bool
+	holder string
+}
+
+func (f *chatFollow) stop() {
+	if f != nil {
+		f.cancel()
+	}
+}
+
+// outlived reports a stream that ended with an earlier agent process than
+// the session now has, so there is more to follow.
+func (f *chatFollow) outlived(holder string) bool {
+	return f != nil && f.done && holder != "" && holder != f.holder
+}
+
+type chatItemsMsg struct {
+	follow *chatFollow
+	items  []api.TranscriptItem // nil when there is nothing new
+	ended  bool
+	err    error
+}
+
+// startChatFollow follows the session in view from the beginning.
+func (a *app) startChatFollow() tea.Cmd {
+	return a.follow(transcript.NewConversation())
+}
+
+// restartChatFollow goes on from where the ended stream got to.
+func (a *app) restartChatFollow() tea.Cmd {
+	return a.follow(a.chat.follow.conv)
+}
+
+func (a *app) follow(conv *transcript.Conversation) tea.Cmd {
+	ctx, cancel := context.WithCancel(a.ctx)
+	f := &chatFollow{
+		ctx: ctx, cancel: cancel, conv: conv,
+		updates: make(chan []api.TranscriptItem, 1), ended: make(chan error, 1),
+	}
+	a.chat.follow = f
+	id, sessions := a.chat.id, a.sessions
+	// The goroutine starts inside a Cmd, so Update does no I/O.
+	return func() tea.Msg {
+		go func() {
+			f.ended <- sessions.Follow(ctx, id, conv, func() {
+				select { // drop the copy nobody has taken yet
+				case <-f.updates:
+				default:
+				}
+				f.updates <- conv.Items() // never blocks: only this sends
+			})
+		}()
+		return f.next()()
+	}
+}
+
+// next waits for the conversation to change or the stream to end.
+func (f *chatFollow) next() tea.Cmd {
+	return func() tea.Msg {
+		if wait := chatRedrawEvery - time.Since(f.last); wait > 0 && !f.last.IsZero() {
+			select {
+			case <-time.After(wait):
+			case <-f.ctx.Done():
+				return nil
+			}
+		}
+		defer func() { f.last = time.Now() }()
+		select {
+		case items := <-f.updates:
+			return chatItemsMsg{follow: f, items: items}
+		case err := <-f.ended:
+			msg := chatItemsMsg{follow: f, ended: true, err: err}
+			select { // the last change may still be waiting
+			case msg.items = <-f.updates:
+			default:
+			}
+			return msg
+		case <-f.ctx.Done():
+			return nil
+		}
+	}
+}
+
+func (a *app) applyChatItems(msg chatItemsMsg) tea.Cmd {
+	// A stream of a view since left, or replaced.
+	if a.mode != modeChat || msg.follow != a.chat.follow {
+		return nil
+	}
+	if msg.items != nil {
+		a.chat.items = msg.items
+		a.chatRender()
+	}
+	if !msg.ended {
+		return msg.follow.next()
+	}
+	if msg.err != nil {
+		if !errors.Is(msg.err, context.Canceled) {
+			a.chat.problem = "cannot follow the conversation: " + msg.err.Error()
+		}
+		return nil
+	}
+	msg.follow.done, msg.follow.holder = true, a.chat.sess.Holder
+	// It may have been resumed already.
+	return a.loadChatSession()
+}
