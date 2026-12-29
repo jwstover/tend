@@ -21,6 +21,7 @@ import (
 	"github.com/jwstover/tend/internal/daemonclient"
 	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/store"
+	"github.com/jwstover/tend/internal/workflow"
 )
 
 type real struct{ *rig }
@@ -89,7 +90,7 @@ func (r real) asked(id api.SessionID) (api.Approval, string) {
 
 func (r real) run(id api.SessionID, file, command string) {
 	r.t.Helper()
-	if err := r.prompt(id, "Run exactly this one shell command, once, and then stop: "+command); err != nil {
+	if err := r.prompt(id, "Run exactly this one shell command, once, and then stop. Ask for approval if it writes a file: "+command); err != nil {
 		r.t.Fatal(err)
 	}
 }
@@ -326,6 +327,29 @@ func newRealRig(t *testing.T, bin string) real {
 		}
 	})
 	return r
+}
+
+// Claude reports a command it left running, wakes by itself when that ends,
+// and hands the step off then, well after the turn it was prompted for.
+func TestRealStepWakes(t *testing.T) {
+	bin := os.Getenv("TEND_E2E_TEND")
+	if bin == "" {
+		t.Skip("TEND_E2E_TEND is not set")
+	}
+	r := newRealRig(t, bin)
+	run := r.startStep(workflow.AgentClaude, "haiku", "bypassPermissions",
+		"Use the Bash tool with run_in_background set to true to run exactly: sleep 25; date >> ran.txt\n"+
+			"Then end your turn at once, without waiting, checking or calling any other tool: you will be told when the command ends. "+
+			"Only then call finish_step with the outcome done and the deliverable WOKE.")
+	r.within("the run to end", 3*time.Minute, func() bool {
+		st := r.rig.run(run).Run.State
+		return st == api.RunDone || st == api.RunFailed
+	})
+	got := r.rig.run(run)
+	r.once("ran.txt")
+	if got.Run.State != api.RunDone || got.Steps[0].Deliverable != "WOKE" {
+		t.Errorf("run = %+v, steps = %+v", got.Run, got.Steps)
+	}
 }
 
 // filesWith lists the files under dirs that contain secret, and counts

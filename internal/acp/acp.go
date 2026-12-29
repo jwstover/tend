@@ -250,8 +250,11 @@ type PromptResult struct {
 	StopReason string `json:"stopReason"`
 }
 
-// StopCancelled is the stop reason of an interrupted turn.
-const StopCancelled = "cancelled"
+// The stop reasons of a turn the agent ended, and of an interrupted one.
+const (
+	StopEndTurn   = "end_turn"
+	StopCancelled = "cancelled"
+)
 
 // UpdateParams are the parameters of session/update.
 type UpdateParams struct {
@@ -285,6 +288,12 @@ const (
 // no prompt open (Claude does, when a background command ends). Any other
 // is a command.
 const TaskTypeTurn = "turn"
+
+// The states of a background task tend tells apart from one that is over.
+const (
+	TaskFailed  = "failed"
+	TaskStopped = "stopped"
+)
 
 // TaskOver reports whether a background task in this state has ended.
 func TaskOver(state string) bool { return state != "running" && state != "stopping" }

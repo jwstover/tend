@@ -416,8 +416,13 @@ func (h *Host) resume(ctx context.Context, req daemon.Request) (any, error) {
 	}
 	// Taking over a step `claude -p` ran starts with resuming its session.
 	if id, err := number("session", p.SessionID); err == nil {
-		if _, err := h.store.AdoptStepSession(ctx, id); err != nil {
-			return nil, err
+		if sess, err := h.store.GetSession(ctx, id); err == nil && sess.Agent == "" {
+			if err := free(ctx, h.store, sess); err != nil {
+				return nil, err
+			}
+			if _, err := h.store.AdoptStepSession(ctx, id); err != nil {
+				return nil, err
+			}
 		}
 	}
 	sess, err := ours(ctx, h.store, p.SessionID)
@@ -504,7 +509,11 @@ func (h *Host) stopBackground(ctx context.Context, req daemon.Request) (any, err
 	if err := free(ctx, h.store, sess); err != nil {
 		return nil, err
 	}
-	// With no agent there is nothing running, and none is started to ask.
+	// With no agent there is nothing running, and none is started to ask. A
+	// daemon that has just started may not have taken up the one there is.
+	unlock := h.lock(sess.ID)
+	h.attachHeld(ctx, sess)
+	unlock()
 	if d := h.driverOf(sess.Holder); sess.Holder != "" && d != nil {
 		select {
 		case d.stops <- requestKey("b-", string(req.DeviceID), string(req.ID)):

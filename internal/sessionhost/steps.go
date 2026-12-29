@@ -43,9 +43,10 @@ const (
 	stepLog = "session:"
 
 	awaitTick = 200 * time.Millisecond
-	// maxBackground bounds what a step whose turn is over is given to
-	// finish what it left running.
-	maxBackground = 10 * time.Minute
+	// maxBackground bounds how long a step whose turn is over is left with
+	// something running and no sign from its agent. Claude lets a command run
+	// for two hours, and wakes when it ends.
+	maxBackground = 3 * time.Hour
 )
 
 // errNoConversation says a step has nothing to resume, so it is started over.
@@ -64,6 +65,25 @@ func (Steps) Check() error { return nil }
 // Run gives the step's session req.Prompt and waits for the turn to end.
 // Without req.Resume it is a new session.
 func (s Steps) Run(ctx context.Context, req runner.StepExec) (agent.HeadlessResult, error) {
+	res, err := s.run(ctx, req)
+	if err := s.stopping(ctx); err != nil {
+		return agent.HeadlessResult{}, err
+	}
+	return res, err
+}
+
+// stopping is the end of ctx once the host has stopped. Its sessions stop
+// answering a moment before the runner is told of it, which says nothing
+// about the step: the next daemon picks it up.
+func (s Steps) stopping(ctx context.Context) error {
+	if s.h.ctx.Err() == nil {
+		return nil
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (s Steps) run(ctx context.Context, req runner.StepExec) (agent.HeadlessResult, error) {
 	var none agent.HeadlessResult
 	bg := context.WithoutCancel(ctx)
 	sr := req.StepRun
@@ -301,6 +321,7 @@ func (s Steps) await(ctx context.Context, sessionID, stepRunID int64, reqID stri
 				unlock := s.h.lock(sessionID)
 				s.h.attachHeld(bg, sess)
 				unlock()
+				d = s.h.driverOf(sess.Holder)
 			}
 		}
 		if !open {
@@ -311,7 +332,15 @@ func (s Steps) await(ctx context.Context, sessionID, stepRunID int64, reqID stri
 			if err != nil {
 				return p, err
 			}
-			if sr.Finished() || d == nil || !d.busy.Load() || time.Since(overSince) > maxBackground {
+			if d == nil {
+				return p, nil
+			}
+			if a := d.after.Load(); a != nil && a.over(sr.Finished(), overSince, s.h.backgroundSettle) {
+				if a.own != nil && p.Result != nil && p.Result.StopReason != acp.StopCancelled {
+					own := *a.own
+					own.Denials += p.Result.Denials
+					p.Result = &own
+				}
 				return p, nil
 			}
 		}
@@ -319,10 +348,67 @@ func (s Steps) await(ctx context.Context, sessionID, stepRunID int64, reqID stri
 		case <-ctx.Done():
 			if !errors.Is(context.Cause(ctx), runner.ErrDetach) {
 				s.interrupt(bg, sessionID, reqID)
+				s.stopBackground(bg, sessionID, p)
 			}
 			return p, ctx.Err()
 		case <-tick.C:
 		}
+	}
+}
+
+// over reports whether a step whose prompt was answered at since has nothing
+// more to come. A turn the agent takes by itself is never cut short, even
+// once the step has handed off in it.
+// settle is what the agent gets to wake after a background command ends.
+func (a *afterTurn) over(finished bool, since time.Time, settle time.Duration) bool {
+	switch {
+	case a.working:
+		return false
+	case finished:
+		return true
+	case a.running > 0:
+		if a.changed.After(since) {
+			since = a.changed
+		}
+		return time.Since(since) > maxBackground
+	}
+	return time.Since(a.changed) > settle
+}
+
+// stopBackground stops what the agent has left running, and the turn it is
+// taking by itself, keeping the session. One that will not stop is ended.
+// p, the prompt it was all for, is then not done, so that the step is gone
+// on with when its run is.
+func (s Steps) stopBackground(ctx context.Context, sessionID int64, p task.SessionPrompt) {
+	sess, err := s.h.store.GetSession(ctx, sessionID)
+	if err != nil || sess.Holder == "" {
+		return
+	}
+	d := s.h.driverOf(sess.Holder)
+	if d == nil {
+		return
+	}
+	quiet := func() bool { a := d.after.Load(); return a != nil && a.running == 0 }
+	if quiet() {
+		return
+	}
+	if err := s.h.store.CutPrompt(ctx, p.ID); err != nil {
+		s.h.log.Error("marking a step's turn as cut short", "session", sessionID, "err", err)
+	}
+	for until := time.Now().Add(s.h.stopTimeout); time.Now().Before(until); time.Sleep(awaitTick) {
+		if quiet() {
+			return
+		}
+		// Asked again each time: a command that ends may start a turn.
+		select {
+		case d.stops <- "pause" + strconv.FormatInt(time.Now().UnixNano(), 36):
+		case <-d.gone:
+			return
+		case <-time.After(awaitTick):
+		}
+	}
+	if err := s.end(ctx, sessionID); err != nil {
+		s.h.log.Error("stopping what a step left running", "session", sessionID, "err", err)
 	}
 }
 
@@ -354,14 +440,14 @@ func (s Steps) interrupt(ctx context.Context, sessionID int64, reqID string) {
 // before the agent answered.
 func headless(p task.SessionPrompt) (agent.HeadlessResult, bool) {
 	r := p.Result
-	if r == nil || r.StopReason == "cancelled" {
+	if r == nil || r.StopReason == acp.StopCancelled {
 		return agent.HeadlessResult{}, false
 	}
 	out := agent.HeadlessResult{Found: true, Text: r.Text, PermissionDenials: r.Denials}
 	switch {
 	case r.Error != "":
 		out.IsError, out.Subtype, out.Text = true, "error", r.Error
-	case r.StopReason != "end_turn":
+	case r.StopReason != acp.StopEndTurn:
 		out.IsError, out.Subtype = true, r.StopReason
 	}
 	return out, true
@@ -369,6 +455,14 @@ func headless(p task.SessionPrompt) (agent.HeadlessResult, bool) {
 
 // Recover waits out, or reads, the runner's last turn at the step run.
 func (s Steps) Recover(ctx context.Context, req runner.StepExec) (runner.Recovery, error) {
+	got, err := s.recover(ctx, req)
+	if err := s.stopping(ctx); err != nil {
+		return runner.Recovery{}, err
+	}
+	return got, err
+}
+
+func (s Steps) recover(ctx context.Context, req runner.StepExec) (runner.Recovery, error) {
 	var none runner.Recovery
 	bg := context.WithoutCancel(ctx)
 	sess, ok, err := s.session(bg, req.StepRun)

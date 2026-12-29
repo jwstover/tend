@@ -158,6 +158,19 @@ func (s *Store) SessionPrompts(ctx context.Context, sessionID int64) ([]task.Ses
 	return out, nil
 }
 
+// CutPrompt marks an answered prompt as cancelled after all: what its agent
+// went on with by itself was stopped.
+func (s *Store) CutPrompt(ctx context.Context, id int64) error {
+	b, err := json.Marshal(task.TurnResult{StopReason: "cancelled"})
+	if err == nil {
+		err = s.q.SetSessionPromptResult(ctx, gen.SetSessionPromptResultParams{Result: string(b), ID: id})
+	}
+	if err != nil {
+		return fmt.Errorf("cutting prompt %d short: %w", id, err)
+	}
+	return nil
+}
+
 // AdoptStepSession makes a step session `claude -p` ran one the daemon runs
 // over ACP. It reports false when it is not such a session.
 func (s *Store) AdoptStepSession(ctx context.Context, id int64) (bool, error) {

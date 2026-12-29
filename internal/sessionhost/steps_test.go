@@ -4,6 +4,7 @@ package sessionhost_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"slices"
 	"strconv"
@@ -68,6 +69,35 @@ func (r *rig) startRun(outcomes []string, prompts ...string) api.RunID {
 		if _, err := s.SetEdge(ctx, steps[0].ID, o, steps[len(steps)-1].ID, nil); err != nil {
 			r.t.Fatal(err)
 		}
+	}
+	var out api.RunResult
+	r.must(api.MethodRunStart, api.RunStartParams{
+		RequestID: daemonclient.NewRequestID(), WorkflowID: api.WorkflowID(strconv.FormatInt(wf.ID, 10)),
+		TaskID: r.taskID, Cwd: r.cwd,
+	}, &out)
+	return out.Run.ID
+}
+
+// startStep starts a run of one step on the given agent.
+func (r *rig) startStep(agent, model, mode, prompt string) api.RunID {
+	r.t.Helper()
+	ctx := context.Background()
+	s, err := store.Open(ctx, r.db)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer s.Close()
+	wf, err := s.CreateWorkflow(ctx, "one step", "")
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	st, err := s.AddStep(ctx, wf.ID, "step", workflow.StepAgent)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	if err := errors.Join(s.SetStepAgent(ctx, st.ID, agent), s.SetStepModel(ctx, st.ID, model),
+		s.SetStepPermissionMode(ctx, st.ID, mode), s.SetStepPrompt(ctx, st.ID, prompt)); err != nil {
+		r.t.Fatal(err)
 	}
 	var out api.RunResult
 	r.must(api.MethodRunStart, api.RunStartParams{

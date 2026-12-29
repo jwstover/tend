@@ -66,9 +66,9 @@ type driver struct {
 	cause   error         // why it was stopped; read after gone
 	// refused says the agent would not resume the session; read after ready.
 	refused bool
-	// busy says the agent is at work, or has something left running, which
-	// whoever waits for a turn to be over looks at.
-	busy atomic.Bool
+	// after is what the agent does with no prompt open, for whoever waits
+	// for a step to be over; nil until the log has been read.
+	after atomic.Pointer[afterTurn]
 
 	// Owned by the driver's goroutine.
 	rec        recorder
@@ -167,6 +167,7 @@ func (d *driver) run(ctx context.Context) {
 	d.readySince = d.active
 	over := false
 	if d.conv.next >= d.until {
+		d.publish()
 		over = d.step(ctx)
 	}
 	for !over {
@@ -176,7 +177,9 @@ func (d *driver) run(ctx context.Context) {
 		case rec := <-records:
 			recap := d.conv.recapping()
 			events := d.conv.apply(rec)
-			d.busy.Store(d.conv.working() || len(d.conv.background) > 0)
+			if d.conv.next >= d.until {
+				d.publish()
+			}
 			d.record(ctx, rec)
 			if len(events) > 0 {
 				// tend's own recap does not make an idle session active.
@@ -223,6 +226,21 @@ func (d *driver) run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// afterTurn is what an agent does once its prompt is answered.
+type afterTurn struct {
+	working bool // it is taking a turn by itself
+	running int  // what it has left running, that turn included
+	changed time.Time
+	own     *task.TurnResult // how the last turn it took by itself ended
+}
+
+func (d *driver) publish() {
+	d.after.Store(&afterTurn{
+		working: d.conv.working(), running: len(d.conv.background),
+		changed: d.conv.backgroundAt, own: d.conv.own,
+	})
 }
 
 var errStopped = errors.New("the tend daemon is stopping; send the request again")

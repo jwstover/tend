@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/jwstover/tend/internal/acp"
 	"github.com/jwstover/tend/internal/holder"
+	"github.com/jwstover/tend/internal/task"
 )
 
 // The keys tend sends lines under. A key is also the JSON-RPC id of a
@@ -77,6 +79,17 @@ func (c *conversation) turnText() (text string, denials int) {
 	return text, denials
 }
 
+// ownTurnDone keeps how a turn the agent took by itself ended.
+func (c *conversation) ownTurnDone(state string) {
+	c.own = &task.TurnResult{StopReason: acp.StopEndTurn}
+	c.own.Text, c.own.Denials = c.turnText()
+	if state == acp.TaskFailed {
+		if c.own.Error = c.own.Text; c.own.Error == "" {
+			c.own.Error = "a turn the agent took by itself failed"
+		}
+	}
+}
+
 type reply struct {
 	result json.RawMessage
 	err    *acp.Error
@@ -109,8 +122,13 @@ type conversation struct {
 	result    *sdkResult
 	rejected  int
 	signedOut bool
-	ended     *holder.End
-	next      int64 // the log offset after the last record folded
+	// own is how the last turn the agent took by itself since the last
+	// prompt ended, nil with none, and backgroundAt when what it has running
+	// last changed.
+	own          *task.TurnResult
+	backgroundAt time.Time
+	ended        *holder.End
+	next         int64 // the log offset after the last record folded
 }
 
 func newConversation() *conversation {
@@ -201,7 +219,7 @@ func (c *conversation) toAgent(key string, line []byte) []event {
 		c.turn = key
 		c.text.Reset()
 		c.said.Reset()
-		c.result, c.rejected = nil, 0
+		c.result, c.rejected, c.own = nil, 0, nil
 		if id, ok := strings.CutPrefix(key, keyPrompt); ok {
 			c.lastPrompt = id
 		}
@@ -295,12 +313,22 @@ func (c *conversation) notification(m acp.Message) []event {
 			c.said.Reset()
 		case acp.UpdateTaskSpawned:
 			if u.AsyncTaskID != "" {
-				c.background[u.AsyncTaskID] = backgroundTask{turn: u.TaskType == acp.TaskTypeTurn, canStop: u.CanStop}
+				own := u.TaskType == acp.TaskTypeTurn
+				if own && c.turn == "" {
+					c.said.Reset()
+					c.result, c.rejected = nil, 0
+				}
+				c.background[u.AsyncTaskID] = backgroundTask{turn: own, canStop: u.CanStop}
+				c.backgroundAt = time.Now()
 				return []event{{kind: evBackground}}
 			}
 		case acp.UpdateTaskState:
-			if _, ok := c.background[u.AsyncTaskID]; ok && acp.TaskOver(u.State) {
+			if t, ok := c.background[u.AsyncTaskID]; ok && acp.TaskOver(u.State) {
+				if t.turn && c.turn == "" && u.State != acp.TaskStopped {
+					c.ownTurnDone(u.State)
+				}
 				delete(c.background, u.AsyncTaskID)
+				c.backgroundAt = time.Now()
 				return []event{{kind: evBackground}}
 			}
 		case acp.UpdateMode:
@@ -344,8 +372,7 @@ func (c *conversation) setupResult(key string) (acp.SetupResult, bool) {
 	return r, json.Unmarshal(rep.result, &r) == nil
 }
 
-// confirmed reports whether the agent answered the setting of an option
-// under key by saying the option now has the value sent.
+// modelSet reports whether the agent has been sent a model.
 func (c *conversation) modelSet() bool {
 	for key := range c.sent {
 		if key == keyModel || (strings.HasPrefix(key, keyOption) && strings.HasSuffix(key, ":model")) {
@@ -355,6 +382,8 @@ func (c *conversation) modelSet() bool {
 	return false
 }
 
+// confirmed reports whether the agent answered the setting of an option
+// under key by saying the option now has the value sent.
 func (c *conversation) confirmed(key, option string) bool {
 	rep, ok := c.reply[key]
 	if !ok || rep.err != nil {

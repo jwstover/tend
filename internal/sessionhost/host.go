@@ -57,6 +57,7 @@ type Store interface {
 	StepRunSessions(ctx context.Context, stepRunID int64) ([]task.Session, error)
 	StepRunTranscripts(ctx context.Context, stepRunID int64) ([]task.StepTranscript, error)
 	SessionPrompts(ctx context.Context, sessionID int64) ([]task.SessionPrompt, error)
+	CutPrompt(ctx context.Context, id int64) error
 	AdoptStepSession(ctx context.Context, id int64) (bool, error)
 	SetStepSessionOptions(ctx context.Context, id int64, model, mode string) error
 	AddStepRunEvents(ctx context.Context, stepRunID int64, evs []workflow.StepEvent) error
@@ -96,6 +97,9 @@ const (
 	// agent to end the turn it was interrupted in.
 	DefaultStopTimeout = 15 * time.Second
 	defaultTick        = 2 * time.Second
+	// DefaultBackgroundSettle is generous: a step ended early is worse than
+	// one that ends a little late.
+	DefaultBackgroundSettle = 10 * time.Second
 )
 
 // Host is the daemon's sessions.
@@ -105,6 +109,7 @@ type Host struct {
 
 	idleAfter, recapTimeout, tick time.Duration
 	answerTimeout, stopTimeout    time.Duration
+	backgroundSettle              time.Duration
 	// MCP is the MCP server a session on a task is given.
 	mcp func(taskID int64) acp.MCPServer
 
@@ -146,6 +151,9 @@ type Config struct {
 	RecapTimeout time.Duration
 	// AnswerTimeout and StopTimeout bound waiting on a silent agent.
 	AnswerTimeout, StopTimeout time.Duration
+	// BackgroundSettle is how long after a background command of a workflow
+	// step ends its agent is given to wake and go on by itself.
+	BackgroundSettle time.Duration
 	// Tick is how often a driver looks for what has fallen due.
 	Tick time.Duration
 	// Notify tells the user a workflow step is waiting for a permission.
@@ -166,7 +174,8 @@ func New(c Config) *Host {
 		agents: c.Agents, log: c.Logger, notify: c.Notify, telemetry: c.Telemetry, legacy: c.Legacy,
 		idleAfter: c.IdleAfter, recapTimeout: c.RecapTimeout, tick: c.Tick,
 		answerTimeout: c.AnswerTimeout, stopTimeout: c.StopTimeout,
-		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1),
+		backgroundSettle: c.BackgroundSettle,
+		ctx:              ctx, cancel: cancel, wake: make(chan struct{}, 1),
 		drivers: map[string]*driver{}, locks: map[int64]*sync.Mutex{},
 		files: map[int64]*sync.Mutex{}, partials: map[int64]api.TranscriptItem{},
 		sentSessions: map[int64]string{}, sentPermissions: map[int64]string{},
@@ -182,6 +191,9 @@ func New(c Config) *Host {
 	}
 	if h.stopTimeout <= 0 {
 		h.stopTimeout = DefaultStopTimeout
+	}
+	if h.backgroundSettle <= 0 {
+		h.backgroundSettle = DefaultBackgroundSettle
 	}
 	if h.tick <= 0 {
 		h.tick = defaultTick

@@ -91,6 +91,8 @@ func runDaemon(ctx context.Context, dbPath string) error {
 
 		AnswerTimeout: answer,
 		StopTimeout:   time.Second,
+
+		BackgroundSettle: time.Second,
 		Notify: func(_ context.Context, _ int64, asked string) {
 			_ = os.WriteFile(dbPath+".notified", []byte(asked), 0o600)
 		},
@@ -261,6 +263,34 @@ func (f *fake) turn(id json.RawMessage, text string) {
 	case "background": // leaves a command running after the turn
 		f.spawn("bg-1", "shell")
 		f.chunk("left it running")
+	case "wakes": // waits for a command it left running, then works on by itself
+		f.spawn("bg-1", "shell")
+		f.chunk("waiting for it")
+		f.reply(id, map[string]any{"stopReason": stop})
+		for !flag("bg-done") {
+			if slices.Contains(lines("stops.txt"), "bg-1") {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		f.update(map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "bg-1", "state": "completed"})
+		time.Sleep(400 * time.Millisecond) // longer than the runner looks
+		f.spawn("turn-1", "turn")
+		f.chunk("it is over: ")
+		record("woke.txt", "woke")
+		for !flag("done") {
+			if slices.Contains(lines("stops.txt"), "turn-1") {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		f.chunk(rest)
+		state := "completed"
+		if rest == "fail" {
+			state = "failed"
+		}
+		f.update(map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "turn-1", "state": state})
+		return
 	case "autonomous": // works on after the turn, and asks
 		f.reply(id, map[string]any{"stopReason": stop})
 		time.Sleep(200 * time.Millisecond)
