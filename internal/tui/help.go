@@ -94,6 +94,7 @@ func helpGroups() []helpGroup {
 			{"h / l", "workflows → steps → edges panes"},
 			{"n / R / D", "new / rename / duplicate"},
 			{"e", "edit step prompt in $EDITOR"},
+			{"o", "step agent"},
 			{"m / p / t", "step model / permission / kind"},
 			{"J / K", "move step down / up"},
 			{"n / e", "add / edit edge (edges pane)"},

@@ -159,6 +159,13 @@ func (a app) resumeGuardedCmd(sess task.Session) tea.Cmd {
 	}
 }
 
+// checkInstalled is agent.CheckInstalled behind a seam, for the same
+// reason runRecap is one: the launch path fires from the Update loop the
+// tests drive, and this repo's own dev machine has claude installed while
+// CI does not, so a direct call would make the tests' outcome depend on
+// the host.
+var checkInstalled = agent.CheckInstalled
+
 // sessionBriefPrompt assembles the system prompt block an interactive
 // session on taskID starts with (task.SessionSystemPrompt): the task, its
 // project and tags, its parent and sub-tasks, both dependency directions,

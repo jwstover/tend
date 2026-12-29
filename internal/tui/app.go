@@ -126,6 +126,7 @@ type Store interface {
 	ListSteps(ctx context.Context, workflowID int64) ([]workflow.Step, error)
 	AddStep(ctx context.Context, workflowID int64, name string, kind workflow.StepKind) (workflow.Step, error)
 	SetStepKind(ctx context.Context, id int64, kind workflow.StepKind) error
+	SetStepAgent(ctx context.Context, id int64, agent string) error
 	SetStepModel(ctx context.Context, id int64, model string) error
 	SetStepPermissionMode(ctx context.Context, id int64, mode string) error
 	SetStepAdvisorModel(ctx context.Context, id int64, model string) error
@@ -493,6 +494,18 @@ type (
 	// log, which runLogLoadedMsg brings in pieces -- a read from offset
 	// `from` to `to`, so a tail appends and a stale read is recognized and
 	// dropped.
+	// agentsCheckedMsg is what stands in the way of running each agent a
+	// workflow's steps name, "" for nothing.
+	agentsCheckedMsg struct {
+		workflowID  int64
+		unavailable map[string]string
+	}
+	// workflowAgentMissingMsg is a run held up by an adapter not installed.
+	workflowAgentMissingMsg struct {
+		t             task.Task
+		w             workflow.Workflow
+		name, install string
+	}
 	runsForViewMsg struct {
 		t    task.Task
 		runs []runSummary
@@ -692,6 +705,9 @@ type app struct {
 	// clear as they are fixed.
 	wfProblems    []workflow.Problem
 	wfProblemsFor int64
+
+	// wfUnavailable says why each agent `v` found missing cannot be run.
+	wfUnavailable map[string]string
 
 	// Step attribute picker overlay: model, permission mode, or the target
 	// step of the edge being drafted.
@@ -1064,6 +1080,13 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case runsForViewMsg:
 		return a, a.openRunViewForTask(msg)
+
+	case agentsCheckedMsg:
+		return a, a.applyAgentsChecked(msg)
+
+	case workflowAgentMissingMsg:
+		a.offerWorkflowAdapter(msg)
+		return a, nil
 
 	case takeoverReturnedMsg:
 		a.openTakeoverPicker(msg)
