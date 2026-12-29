@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"charm.land/glamour/v2"
+	glamourstyles "charm.land/glamour/v2/styles"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jwstover/tend/internal/api"
@@ -35,7 +36,12 @@ type chatCache struct {
 }
 
 func newChatCache(width int) *chatCache {
-	r, _ := newBodyRenderer(width)
+	// A chat keeps the agent's line breaks, where a task body reflows.
+	r, _ := glamour.NewTermRenderer(
+		glamour.WithStandardStyle(glamourstyles.DarkStyle),
+		glamour.WithWordWrap(max(width, 10)),
+		glamour.WithPreservedNewLines(),
+	)
 	return &chatCache{width: width, renderer: r, blocks: map[string]chatBlock{}}
 }
 

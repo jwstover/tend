@@ -100,7 +100,9 @@ func permissionDetail(p task.SessionPermission, items []api.TranscriptItem) []st
 			if c.NewText != nil {
 				diffs = append(diffs, marked("+ ", *c.NewText)...)
 			}
-		case c.Content != nil && c.Content.Text != "":
+		case c.Content != nil && c.Content.Text != "" &&
+			!bytes.Contains(call.RawInput, []byte(c.Content.Text)):
+			// A note the input does not already say.
 			notes = append(notes, strings.Split(c.Content.Text, "\n")...)
 		}
 	}

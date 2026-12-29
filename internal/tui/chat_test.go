@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -340,3 +342,39 @@ func TestChatStartFailureIsShown(t *testing.T) {
 }
 
 func idText(id int64) string { return strconv.FormatInt(id, 10) }
+
+// $EDITOR's text goes into the prompt box, unsent.
+func TestChatEditor(t *testing.T) {
+	m, _, _ := chatOn(t)
+	path := filepath.Join(t.TempDir(), "prompt.md")
+	if err := os.WriteFile(path, []byte("from the editor\n\nsecond paragraph\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m = drive(t, m, chatEditorMsg{gen: m.(app).chat.gen, path: path})
+	a := m.(app)
+	if got := a.chat.input.Value(); got != "from the editor\n\nsecond paragraph" {
+		t.Errorf("draft = %q", got)
+	}
+	if len(testSessions.made()) != 0 {
+		t.Errorf("calls = %q, want none", testSessions.made())
+	}
+}
+
+// An edit's request shows the file and its text, which only the
+// conversation carries for some agents.
+func TestPermissionDetailOfAnEdit(t *testing.T) {
+	items := []api.TranscriptItem{
+		{ID: "h:1", Kind: api.TranscriptToolCall, ToolCallID: "e", Data: json.RawMessage(
+			`{"content":[{"type":"diff","path":"/w/a.txt","oldText":"old\n","newText":"new\n"}]}`)},
+		{ID: "h:2", Kind: api.TranscriptOther, Data: json.RawMessage(
+			`{"id":1,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"e","locations":[{"path":"/w/a.txt"}]}}}`)},
+		// The same id from an earlier agent process.
+		{ID: "g:9", Kind: api.TranscriptOther, Data: json.RawMessage(
+			`{"id":1,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"z","rawInput":{"command":"nope"}}}}`)},
+	}
+	got := permissionDetail(task.SessionPermission{Holder: "h", RPCID: "1"}, items)
+	want := []string{"/w/a.txt", "- old", "+ new"}
+	if !slices.Equal(got, want) {
+		t.Errorf("detail = %q, want %q", got, want)
+	}
+}
