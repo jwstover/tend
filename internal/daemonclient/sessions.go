@@ -60,6 +60,14 @@ func (s *Sessions) Resume(ctx context.Context, id int64) error {
 		api.SessionActionParams{RequestID: NewRequestID(), SessionID: sessionID(id)}, nil)
 }
 
+// SetOptions changes a session's model or mode; "" keeps the one it has.
+// It resumes a session closed while idle.
+func (s *Sessions) SetOptions(ctx context.Context, id int64, model, mode string) error {
+	return s.slow.call(ctx, api.MethodSessionSetOptions, api.SessionSetOptionsParams{
+		RequestID: NewRequestID(), SessionID: sessionID(id), Model: model, Mode: mode,
+	}, nil)
+}
+
 // Interrupt stops the turn under way.
 func (s *Sessions) Interrupt(ctx context.Context, id int64) error {
 	return s.quick.call(ctx, api.MethodSessionInterrupt,

@@ -62,12 +62,18 @@ type chatState struct {
 	items   []api.TranscriptItem
 	follow  *chatFollow
 	cache   *chatCache
-	running []runningTask  // what the agent has left running
-	entries []chatEntry    // the conversation's blocks, permission requests last
-	index   map[string]int // entry id to its place
-	bottom  bool           // stay at the end as the conversation grows
-	anchor  string         // else the entry at the top, and the line of it
-	line    int
+	running []runningTask // what the agent has left running
+	// What the agent offers; menuSel is the command highlighted, and
+	// dismissed the draft whose list was closed.
+	commands  []agentCommand
+	options   map[string][]configValue
+	menuSel   int
+	dismissed string
+	entries   []chatEntry    // the conversation's blocks, permission requests last
+	index     map[string]int // entry id to its place
+	bottom    bool           // stay at the end as the conversation grows
+	anchor    string         // else the entry at the top, and the line of it
+	line      int
 	// selected is the tool call that o unfolds; toggled are those unfolded,
 	// or folded again while allOpen.
 	selected string
@@ -227,6 +233,7 @@ func (a *app) chatRender() {
 	c.cache.cwd = c.sess.Cwd
 	var stopped map[string]bool
 	c.running, stopped = c.cache.running(c.items, c.sess.Holder)
+	c.commands, c.options = c.cache.offered(c.items)
 	entries := c.cache.entries(c.items, stopped, c.running)
 	for _, p := range c.perms {
 		entries = append(entries, chatEntry{id: "perm:" + strconv.FormatInt(p.ID, 10), gap: len(entries) > 0, perm: &p})
@@ -249,9 +256,9 @@ func (a *app) chatResize() {
 }
 
 // chatPage is how many lines of the conversation show: the body less what
-// is running, the status line and the prompt box.
+// is between it and the status line, that line, and the prompt box.
 func (a app) chatPage() int {
-	return max(a.bodyHeight-1-len(a.runningLines())-a.chat.input.Height(), 1)
+	return max(a.bodyHeight-1-len(a.runningLines())-len(a.menuLines())-a.chat.input.Height(), 1)
 }
 
 // runningLines lists what the agent has left running.
@@ -277,7 +284,19 @@ func (a app) runningLines() []string {
 // --- keys -------------------------------------------------------------------
 
 func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// The list of commands has the keys that move and pick in it.
+	if a.chat.composing && a.completionKey(msg.String()) {
+		return a, nil
+	}
 	switch msg.String() {
+	case "shift+tab":
+		if a.chat.composing {
+			a.openChatChoice(optionMode)
+			return a, nil
+		}
+	case "ctrl+o":
+		a.openChatChoice(optionModel)
+		return a, nil
 	case "ctrl+c":
 		switch {
 		case a.chatBusy() && a.chatWorkingUnprompted():
@@ -315,10 +334,18 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, a.chatAnswer(n)
 		}
 		var cmd tea.Cmd
+		draft := a.chat.input.Value()
 		a.chat.input, cmd = a.chat.input.Update(msg)
+		if a.chat.input.Value() != draft {
+			a.chat.menuSel = 0
+		}
 		return a, cmd
 	}
 	switch msg.String() {
+	case "m":
+		a.openChatChoice(optionMode)
+	case "M":
+		a.openChatChoice(optionModel)
 	case "i", "enter":
 		return a, a.chatCompose()
 	case "q", "esc", "h":
@@ -346,7 +373,7 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "X":
 		a.armSessionStop()
 	case "?":
-		a.status = flash{text: "i type · J/K select · o unfold · Z all · 1-9 answer · ctrl+c interrupt or stop · /exit or X end · q back"}
+		a.status = flash{text: "i type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit or X end · q back"}
 	default:
 		if n, ok := chatOption(msg); ok {
 			return a, a.chatAnswer(n)
@@ -589,7 +616,7 @@ func (a app) chatView() string {
 	for len(lines) < page {
 		lines = append(lines, "")
 	}
-	lines = append(append(lines[:page], a.runningLines()...), a.chatStatusLine())
+	lines = append(append(append(lines[:page], a.runningLines()...), a.menuLines()...), a.chatStatusLine())
 	lines = append(lines, strings.Split(c.input.View(), "\n")...)
 	for i, l := range lines {
 		lines[i] = ansi.Truncate(l, max(a.width, 1), "")
@@ -605,9 +632,9 @@ func (a app) chatStatusLine() string {
 	parts := []string{s.Title.Render(agentTitle(c.agent))}
 	if c.loaded {
 		if c.sess.Model != "" {
-			parts = append(parts, s.Dimmed.Render(oneLine(c.sess.Model)))
+			parts = append(parts, s.Dimmed.Render(a.valueName(optionModel, c.sess.Model)))
 		}
-		parts = append(parts, s.Dimmed.Render("mode ")+s.Accent.Bold(true).Render(oneLine(c.sess.Mode)))
+		parts = append(parts, s.Dimmed.Render("mode ")+s.Accent.Bold(true).Render(a.valueName(optionMode, c.sess.Mode)))
 		parts = append(parts, a.chatStateCell())
 	} else {
 		parts = append(parts, s.Muted.Render("starting"+s.Glyphs.Ellipsis))
@@ -693,7 +720,10 @@ func (a app) permissionLines(p task.SessionPermission) []string {
 func (a app) chatHints() [][2]string {
 	var hints [][2]string
 	if a.chat.composing {
-		hints = [][2]string{{"⏎", "send"}, {"alt+⏎", "newline"}, {"ctrl+g", "editor"}, {"esc", "conversation"}}
+		hints = [][2]string{{"⏎", "send"}, {"alt+⏎", "newline"}, {"shift+tab", "mode"}, {"ctrl+o", "model"}, {"ctrl+g", "editor"}, {"esc", "conversation"}}
+		if len(a.completions()) > 0 {
+			return [][2]string{{"↑/↓", "choose"}, {"tab", "complete"}, {"⏎", "complete or send"}, {"esc", "close"}}
+		}
 		if len(a.chat.perms) > 0 && a.chat.input.Value() == "" {
 			hints = append([][2]string{{"1-9", "answer"}}, hints...)
 		}
@@ -701,7 +731,7 @@ func (a app) chatHints() [][2]string {
 		if len(a.chat.perms) > 0 {
 			hints = [][2]string{{"1-9", "answer"}}
 		}
-		hints = append(hints, [][2]string{{"i", "type"}, {"j/k", "scroll"}, {"J/K", "select"}, {"o", "unfold"}, {"X", "end"}, {"q", "back"}}...)
+		hints = append(hints, [][2]string{{"i", "type"}, {"j/k", "scroll"}, {"J/K", "select"}, {"o", "unfold"}, {"m", "mode"}, {"M", "model"}, {"X", "end"}, {"q", "back"}}...)
 	}
 	switch {
 	case a.chatBusy():

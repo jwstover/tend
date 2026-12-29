@@ -562,6 +562,7 @@ type app struct {
 	// The chat view and the session being asked for (chat.go, chatstart.go).
 	chat     chatState
 	cs       chatStart
+	choice   chatChoice // the picker of a session's model or mode
 	sessions SessionControl
 
 	ctx   context.Context
@@ -1455,6 +1456,10 @@ func (a app) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// An open session picker swallows all keys.
 	if a.sessionPicker.open {
 		return a.handleSessionPickerKey(msg)
+	}
+
+	if a.choice.picker.open {
+		return a.handleChatChoiceKey(msg)
 	}
 
 	// The agent picker of a new chat session.
@@ -3069,7 +3074,7 @@ func (a app) View() tea.View {
 	// the design's splice.
 	if a.palette.open || a.helpOpen || a.urlPicker.open || a.sessionPicker.open ||
 		a.projectPicker.open || a.parentPicker.open || a.depPicker.open || a.lp.open || a.wfPicker.open || a.wfRunPicker.open || a.searchOpen ||
-		a.gatePicker.open || a.takeover.open || a.retry.open || a.cs.agentPicker.open {
+		a.gatePicker.open || a.takeover.open || a.retry.open || a.cs.agentPicker.open || a.choice.picker.open {
 		box := a.paletteView()
 		switch {
 		case a.helpOpen:
@@ -3100,6 +3105,8 @@ func (a app) View() tea.View {
 			box = a.retryPickerView()
 		case a.cs.agentPicker.open:
 			box = a.agentPickerView()
+		case a.choice.picker.open:
+			box = a.chatChoiceView()
 		}
 		rows := strings.Split(box, "\n")
 		if maxRows := max(a.height-1, 1); len(rows) > maxRows {
@@ -3204,7 +3211,7 @@ func (a app) headerLine() string {
 	case a.mode == modeChat:
 		// The mode is always on screen, here and above the prompt box.
 		if a.chat.sess.Mode != "" {
-			right = s.CountLabel.Render("mode ") + s.CountNum.Render(oneLine(a.chat.sess.Mode)) + "  "
+			right = s.CountLabel.Render("mode ") + s.CountNum.Render(oneLine(a.valueName(optionMode, a.chat.sess.Mode))) + "  "
 		}
 	case a.mode == modeStandup:
 		right = s.CountLabel.Render(task.WindowLabel(a.standupSince, time.Now())) + "  "

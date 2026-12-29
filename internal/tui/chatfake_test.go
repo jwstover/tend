@@ -80,6 +80,10 @@ func (f *fakeSessions) Resume(context.Context, int64) error    { return f.note("
 func (f *fakeSessions) Interrupt(context.Context, int64) error { return f.note("interrupt") }
 func (f *fakeSessions) Stop(context.Context, int64) error      { return f.note("stop") }
 func (f *fakeSessions) Close() error                           { return nil }
+func (f *fakeSessions) SetOptions(_ context.Context, _ int64, model, mode string) error {
+	return f.note("set model=" + model + " mode=" + mode)
+}
+
 func (f *fakeSessions) StopBackground(context.Context, int64) error {
 	return f.note("stop background")
 }

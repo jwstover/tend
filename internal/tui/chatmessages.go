@@ -22,18 +22,26 @@ type chatMessage struct {
 	taskType                    string
 
 	piece string // of a command's output
+
+	commands []agentCommand // nil unless the message lists them
+	options  []configOption // models and modes, in any message with them
 }
 
 func parseChatMessage(data json.RawMessage) (m chatMessage) {
 	var msg struct {
+		Result struct {
+			ConfigOptions []configOption `json:"configOptions"`
+		} `json:"result"`
 		Params struct {
 			Update struct {
-				SessionUpdate string `json:"sessionUpdate"`
-				AsyncTaskID   string `json:"asyncTaskId"`
-				Name          string `json:"name"`
-				TaskType      string `json:"taskType"`
-				State         string `json:"state"`
-				ToolCallID    string `json:"toolCallId"`
+				Commands      []agentCommand `json:"availableCommands"`
+				ConfigOptions []configOption `json:"configOptions"`
+				SessionUpdate string         `json:"sessionUpdate"`
+				AsyncTaskID   string         `json:"asyncTaskId"`
+				Name          string         `json:"name"`
+				TaskType      string         `json:"taskType"`
+				State         string         `json:"state"`
+				ToolCallID    string         `json:"toolCallId"`
 				Meta          struct {
 					Whole struct {
 						Data string `json:"data"`
@@ -52,6 +60,7 @@ func parseChatMessage(data json.RawMessage) (m chatMessage) {
 	return chatMessage{
 		update: u.SessionUpdate, task: u.AsyncTaskID, name: u.Name, taskType: u.TaskType,
 		state: u.State, toolCall: u.ToolCallID, piece: u.Meta.Delta.Data + u.Meta.Whole.Data,
+		commands: u.Commands, options: append(msg.Result.ConfigOptions, u.ConfigOptions...),
 	}
 }
 

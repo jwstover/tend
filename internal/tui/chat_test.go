@@ -482,3 +482,76 @@ func detailOf(items []api.TranscriptItem) []string {
 	}
 	return out
 }
+
+// offers is what an agent says it has: commands, and a model and mode list.
+func offers() []api.TranscriptItem {
+	return []api.TranscriptItem{
+		{ID: "h:0", Kind: api.TranscriptOther, Data: json.RawMessage(`{"id":"new","result":{"configOptions":[` +
+			`{"id":"model","options":[{"value":"gpt","name":"The Model"},{"value":"mini","name":"The Small One"}]},` +
+			`{"id":"mode","options":[{"value":"read-only","name":"Read-only"},{"value":"agent","name":"Auto review"}]}]}}`)},
+		message("h:1", `{"sessionUpdate":"available_commands_update","availableCommands":[`+
+			`{"name":"compact","description":"make room"},{"name":"review","description":"look it over"},{"name":"$draw","description":"a picture"}]}`),
+	}
+}
+
+func TestChatCompletesTheAgentsCommands(t *testing.T) {
+	m, _, sess := chatOn(t, offers()...)
+	m = typeInto(t, m, "/")
+	got := screen(m)
+	for _, want := range []string{"/compact  make room", "/review", "/exit"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("list missing %q\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "$draw") {
+		t.Errorf("another mark's commands are listed:\n%s", got)
+	}
+	m = typeInto(t, m, "rev")
+	m = drive(t, m, enterKey)
+	if got := m.(app).chat.input.Value(); got != "/review " {
+		t.Fatalf("draft = %q", got)
+	}
+	m = typeInto(t, m, "this")
+	m = drive(t, m, enterKey)
+	if want := "prompt " + idText(sess.ID) + " /review this"; !slices.Contains(testSessions.made(), want) {
+		t.Errorf("calls = %q", testSessions.made())
+	}
+
+	// A command typed out is sent at once; a name with its own mark keeps it.
+	m = typeInto(t, m, "/compact")
+	m = drive(t, m, enterKey)
+	if want := "prompt " + idText(sess.ID) + " /compact"; !slices.Contains(testSessions.made(), want) {
+		t.Errorf("calls = %q", testSessions.made())
+	}
+	m = typeInto(t, m, "$dr")
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyTab})
+	if got := m.(app).chat.input.Value(); got != "$draw " {
+		t.Errorf("draft = %q", got)
+	}
+	// esc closes the list and leaves the draft.
+	m = drive(t, m, ctrlC) // clears the draft
+	m = typeInto(t, m, "/co")
+	m = drive(t, m, escKey)
+	if a := m.(app); !a.chat.composing || a.chat.input.Value() != "/co" || len(a.completions()) != 0 {
+		t.Errorf("composing %v, draft %q", a.chat.composing, a.chat.input.Value())
+	}
+}
+
+func TestChatChangesModeAndModel(t *testing.T) {
+	m, _, _ := chatOn(t, offers()...)
+	if got := screen(m); !strings.Contains(got, "mode Read-only") {
+		t.Errorf("the mode is not shown by name:\n%s", got)
+	}
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if got := screen(m); !strings.Contains(got, "Auto review") {
+		t.Fatalf("no mode picker:\n%s", got)
+	}
+	m = drive(t, m, keyPress('2'))
+	m = drive(t, m, escKey)
+	m = drive(t, m, keyPress('M'))
+	drive(t, m, keyPress('2'))
+	want := []string{"set model= mode=agent", "set model=mini mode="}
+	if got := testSessions.made(); !slices.Equal(got, want) {
+		t.Errorf("calls = %q, want %q", got, want)
+	}
+}

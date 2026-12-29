@@ -713,6 +713,9 @@ func (a app) agentListLines(width int) []string {
 		}
 		mark, markStyle := sessionStatusCell(s, r.sess.Status)
 		right := relTime(r.sess.LastActiveAt, now)
+		if r.sess.Agent != "" {
+			right = sessionKind(r.sess.Session) + " · " + right
+		}
 		if r.headless() {
 			right = "headless · " + right
 		}
