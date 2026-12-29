@@ -145,14 +145,14 @@ func TestChatApproval(t *testing.T) {
 			t.Errorf("approval missing %q:\n%s", want, got)
 		}
 	}
-	// The empty prompt box gave up the keyboard: one key answers.
+	// With nothing typed, one key answers from the prompt box.
 	m = drive(t, m, keyPress('2'))
 	if !slices.Contains(testSessions.made(), "answer no") {
 		t.Fatalf("calls = %q, want answer no", testSessions.made())
 	}
 	a := m.(app)
 	if len(a.chat.perms) != 0 || !a.chat.composing {
-		t.Errorf("after answering: %d open, composing %v; want none and the box back", len(a.chat.perms), a.chat.composing)
+		t.Errorf("after answering: %d open, composing %v; want none and still in the box", len(a.chat.perms), a.chat.composing)
 	}
 	if strings.Contains(screen(m), "Approval needed") {
 		t.Errorf("answered request still shown:\n%s", screen(m))
@@ -175,6 +175,21 @@ func TestChatDigitWhileTypingDoesNotAnswer(t *testing.T) {
 	drive(t, m, keyPress('1'))
 	if !slices.Contains(testSessions.made(), "answer yes") {
 		t.Errorf("calls = %q, want answer yes", testSessions.made())
+	}
+}
+
+// A request that arrives as a prompt is being started leaves the keyboard
+// where it was.
+func TestChatApprovalLeavesTypingAlone(t *testing.T) {
+	m, s, sess := chatOn(t)
+	m = ask(t, m, s, sess.ID)
+	m = typeInto(t, m, "haqX")
+	a := m.(app)
+	if a.mode != modeChat || a.chat.input.Value() != "haqX" {
+		t.Errorf("mode %v, draft %q; want the chat with haqX typed", a.mode, a.chat.input.Value())
+	}
+	if calls := testSessions.made(); len(calls) != 0 {
+		t.Errorf("calls = %q, want none", calls)
 	}
 }
 

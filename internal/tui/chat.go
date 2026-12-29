@@ -63,11 +63,8 @@ type chatState struct {
 
 	input     textarea.Model
 	composing bool
-	// yielded: the box gave up the keyboard for a permission request, and
-	// takes it back once none is left.
-	yielded bool
-	sending bool
-	problem string // why the view has nothing to show, or lost the stream
+	sending   bool
+	problem   string // why the view has nothing to show, or lost the stream
 
 	returnMode viewMode
 }
@@ -147,7 +144,7 @@ func (a *app) leaveChat() tea.Cmd {
 }
 
 func (a *app) chatCompose() tea.Cmd {
-	a.chat.composing, a.chat.yielded = true, false
+	a.chat.composing = true
 	return a.chat.input.Focus()
 }
 
@@ -190,24 +187,13 @@ func (a *app) applyChatSession(msg chatSessionMsg) tea.Cmd {
 	c.taskID, c.agent = msg.sess.TaskID, msg.sess.Agent
 
 	var cmds []tea.Cmd
-	fresh := false
+	// A new request is scrolled into view. It leaves the keyboard where it
+	// was: whoever is typing must not find their keys run as commands.
 	for _, p := range c.perms {
 		if _, seen := c.armedAt[p.ID]; !seen {
 			c.armedAt[p.ID] = time.Now().Add(chatArmDelay)
-			fresh = true
+			c.bottom = true
 		}
-	}
-	switch {
-	case fresh:
-		c.bottom = true
-		// Hand the keyboard to the request, unless something is being
-		// typed.
-		if c.composing && c.input.Value() == "" {
-			a.chatBlur()
-			c.yielded = true
-		}
-	case len(c.perms) == 0 && c.yielded:
-		cmds = append(cmds, a.chatCompose())
 	}
 	// The stream ended with the session; a resumed one has more.
 	if c.follow.outlived(c.sess.Holder) {
@@ -291,10 +277,14 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "esc":
 			a.chatBlur()
-			a.chat.yielded = false
 			return a, nil
 		case "enter":
 			return a, a.chatSend()
+		}
+		// With nothing typed, a digit answers a waiting request.
+		if n, ok := chatOption(msg); ok && a.chat.input.Value() == "" &&
+			len(a.chat.perms) > 0 && n < len(a.chat.perms[0].Options) {
+			return a, a.chatAnswer(n)
 		}
 		var cmd tea.Cmd
 		a.chat.input, cmd = a.chat.input.Update(msg)
@@ -322,11 +312,19 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "?":
 		a.status = flash{text: "i type · 1-9 answer · ctrl+c interrupt · X end session · ctrl+g $EDITOR · q back"}
 	default:
-		if len(msg.Text) == 1 && msg.Text[0] >= '1' && msg.Text[0] <= '9' {
-			return a, a.chatAnswer(int(msg.Text[0] - '1'))
+		if n, ok := chatOption(msg); ok {
+			return a, a.chatAnswer(n)
 		}
 	}
 	return a, nil
+}
+
+// chatOption is the option a digit key stands for, counting from zero.
+func chatOption(msg tea.KeyPressMsg) (int, bool) {
+	if len(msg.Text) != 1 || msg.Text[0] < '1' || msg.Text[0] > '9' {
+		return 0, false
+	}
+	return int(msg.Text[0] - '1'), true
 }
 
 // chatPaste puts pasted text in the prompt box, wherever the keyboard was.
@@ -551,7 +549,7 @@ func (a app) chatStatusLine() string {
 	}
 	line := "  " + strings.Join(parts, sep)
 	switch {
-	case len(c.perms) > 0 && c.composing:
+	case len(c.perms) > 0 && c.composing && c.input.Value() != "":
 		line += sep + chatAlert(s).Render("approval needed: esc, then a number")
 	case len(c.perms) > 0:
 		line += sep + chatAlert(s).Render("approval needed: press its number")
@@ -618,6 +616,9 @@ func (a app) chatHints() [][2]string {
 	var hints [][2]string
 	if a.chat.composing {
 		hints = [][2]string{{"⏎", "send"}, {"alt+⏎", "newline"}, {"ctrl+g", "editor"}, {"esc", "conversation"}}
+		if len(a.chat.perms) > 0 && a.chat.input.Value() == "" {
+			hints = append([][2]string{{"1-9", "answer"}}, hints...)
+		}
 	} else {
 		if len(a.chat.perms) > 0 {
 			hints = [][2]string{{"1-9", "answer"}}
