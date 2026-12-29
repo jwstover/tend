@@ -50,6 +50,10 @@ func SkipsApprovals(mode string) bool {
 	return false
 }
 
+// CustomMode reports whether mode is one the user set up themselves, a
+// Codex permission profile: what it lets through without asking is not said.
+func CustomMode(mode string) bool { return strings.HasPrefix(mode, "permission-profile:") }
+
 // Command is an agent's process. Env is its whole environment and is never
 // written to disk.
 type Command struct {

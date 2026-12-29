@@ -214,7 +214,8 @@ func (a app) handleChatChoiceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		option := a.choice.option
 		a.choice = chatChoice{}
-		if option == optionMode && v.Value != a.chat.sess.Mode && acpagent.SkipsApprovals(v.Value) {
+		if option == optionMode && v.Value != a.chat.sess.Mode &&
+			(acpagent.SkipsApprovals(v.Value) || acpagent.CustomMode(v.Value)) {
 			a.armMode(v)
 			return a, nil
 		}
@@ -223,12 +224,18 @@ func (a app) handleChatChoiceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// armMode asks before switching to a mode in which nothing is asked: it is
-// one digit away in the picker, and what the agent then does is not undone.
+// armMode asks before switching to a mode in which nothing is asked, or may
+// not be: it is one digit away in the picker, and what the agent then does is
+// not undone.
 func (a *app) armMode(v configValue) {
+	name := a.valueName(optionMode, v.Value)
+	title, desc := "turn approvals off? "+name, "switch: the agent will then act without asking you"
+	if acpagent.CustomMode(v.Value) {
+		title, desc = "switch to your profile "+name+"?", "switch: tend cannot tell what it does without asking"
+	}
 	a.confirm = &confirmation{
-		title: "turn approvals off? " + a.valueName(optionMode, v.Value),
-		desc:  "switch: the agent will then act without asking you",
+		title: title,
+		desc:  desc,
 		run:   func(a app) tea.Cmd { return a.setOption(optionMode, v) },
 	}
 	a.resize()

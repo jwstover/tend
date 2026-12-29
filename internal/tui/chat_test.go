@@ -558,7 +558,11 @@ func TestChatChangesModeAndModel(t *testing.T) {
 }
 
 func TestChatAsksBeforeTurningApprovalsOff(t *testing.T) {
-	for _, mode := range []string{"bypassPermissions", "agent-full-access"} {
+	for mode, title := range map[string]string{
+		"bypassPermissions":        "turn approvals off? No asking",
+		"agent-full-access":        "turn approvals off? No asking",
+		"permission-profile:loose": "switch to your profile No asking?",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			m, _, _ := chatOn(t, api.TranscriptItem{ID: "h:0", Kind: api.TranscriptOther, Data: []byte(
 				`{"id":"new","result":{"configOptions":[{"id":"mode","options":[{"value":"read-only","name":"Read-only"},` +
@@ -568,7 +572,7 @@ func TestChatAsksBeforeTurningApprovalsOff(t *testing.T) {
 				return drive(t, m, keyPress(n))
 			}
 			m = pick(m, '2')
-			if got := screen(m); !strings.Contains(got, "turn approvals off? No asking") {
+			if got := screen(m); !strings.Contains(got, title) {
 				t.Fatalf("no confirmation:\n%s", got)
 			}
 			m = drive(t, m, escKey)
