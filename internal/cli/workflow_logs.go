@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/jwstover/tend/internal/agent"
+	"github.com/jwstover/tend/internal/transcript"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -33,7 +34,7 @@ type logsOpts struct {
 }
 
 // newWorkflowLogsCmd is the shell's window on a run's output: the current
-// step's stream-json log rendered the way the TUI's run view shows it (the
+// step's log rendered the way the TUI's run view shows it (the
 // assistant's text and its tool calls), or raw, or the runner's own log;
 // with -f it follows the daemon's run.log until the step hands off or the
 // run ends, so `start` then `logs -f` reads like watching the step.
@@ -44,7 +45,7 @@ func newWorkflowLogsCmd(open openWorkflowStore, dbPath func() string) *cobra.Com
 		Short: "Print a run's step log (rendered, raw, or the runner's own), optionally following it",
 		Long: "Print the log of one of a run's steps: by default the step the run is on " +
 			"(or the last one), or the step numbered N the way `status` lists them. The " +
-			"stream-json is rendered to the assistant's text and tool calls; --raw prints " +
+			"log is rendered to the agent's text and tool calls; --raw prints " +
 			"the lines as written. --runner prints the runner's own progress log instead. " +
 			"With -f, keep printing as the file grows until the step finishes or the run ends.",
 		Args: cobra.ExactArgs(1),
@@ -71,7 +72,7 @@ func newWorkflowLogsCmd(open openWorkflowStore, dbPath func() string) *cobra.Com
 	}
 	cmd.Flags().IntVar(&opts.step, "step", 0, "which step run to show, numbered as `status` lists them (default: the current step)")
 	cmd.Flags().BoolVarP(&opts.follow, "follow", "f", false, "keep printing new lines until the step finishes or the run ends")
-	cmd.Flags().BoolVar(&opts.raw, "raw", false, "print the stream-json lines as written instead of rendering them")
+	cmd.Flags().BoolVar(&opts.raw, "raw", false, "print the log's JSON lines as written instead of rendering them")
 	cmd.Flags().BoolVar(&opts.runner, "runner", false, "print the run's runner.log instead of a step log (ignores --step and --raw)")
 	return cmd
 }
@@ -108,7 +109,24 @@ func showLogs(ctx context.Context, out io.Writer, s WorkflowStore, runs RunContr
 		return fmt.Errorf("no log yet for step %d (%s)", idx+1, label)
 	}
 
+	// A step run over ACP keeps a conversation, one that `claude -p` ran a
+	// stream-json log.
+	// A step run over ACP keeps a conversation, one that `claude -p` ran a
+	// stream-json log.
 	render := agent.RenderStreamLine
+	if transcript.IsPath(sr.LogPath) {
+		render = (&transcript.Renderer{}).Line
+	} else {
+		// A step `claude -p` began and a session over ACP went on with: the
+		// log is its first part.
+		sessions, err := s.StepRunTranscripts(ctx, sr.ID)
+		if err != nil {
+			return err
+		}
+		if len(sessions) > 0 {
+			return showAdopted(ctx, out, s, run.ID, sr.ID, sr.LogPath, sessions[len(sessions)-1].Path, opts)
+		}
+	}
 	if opts.raw {
 		render = rawLine
 	}
@@ -123,6 +141,38 @@ func showLogs(ctx context.Context, out io.Writer, s WorkflowStore, runs RunContr
 	log := runs.FollowLog(ctx, runID, sr.ID, 0)
 	defer log.Close()
 	return printLines(ctx, out, log, render)
+}
+
+// showAdopted prints a step's old log and then the conversation that went on
+// from it, following the latter until the step finishes when asked.
+func showAdopted(ctx context.Context, out io.Writer, s WorkflowStore, runID, stepRunID int64, log, conversation string, opts logsOpts) error {
+	old, render := agent.RenderStreamLine, (&transcript.Renderer{}).Line
+	if opts.raw {
+		old, render = rawLine, rawLine
+	}
+	first := &tailer{path: log}
+	if err := first.emit(out, old); err != nil {
+		return err
+	}
+	if err := first.flush(out, old); err != nil {
+		return err
+	}
+	t := &tailer{path: conversation}
+	if !opts.follow {
+		return t.emit(out, render)
+	}
+	return followLog(ctx, out, t, render, func(ctx context.Context) (bool, error) {
+		stepRuns, err := s.ListStepRunsForRun(ctx, runID)
+		if err != nil {
+			return false, err
+		}
+		for _, sr := range stepRuns {
+			if sr.ID == stepRunID && sr.Finished() {
+				return true, nil
+			}
+		}
+		return runEnded(ctx, s, runID)
+	})
 }
 
 // printLines writes the rendering of each line of r to out until r ends. A

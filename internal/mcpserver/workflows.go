@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -42,6 +43,7 @@ type authoredStepOut struct {
 	Name           string            `json:"name"`
 	Kind           string            `json:"kind"`
 	Position       int               `json:"position"`
+	Agent          string            `json:"agent,omitempty"`
 	PromptMD       string            `json:"prompt_md,omitempty"`
 	Model          string            `json:"model,omitempty"`
 	PermissionMode string            `json:"permission_mode,omitempty"`
@@ -75,11 +77,6 @@ type workflowGraphOut struct {
 	// graph is sound and every prompt renders.
 	Problems []string `json:"problems"`
 }
-
-// permissionModes are the --permission-mode values a step may pin, the
-// same set the TUI's picker offers; "" means inherit. Kept strict because
-// a value claude rejects fails the run at launch, long after authoring.
-var permissionModes = []string{"default", "acceptEdits", "bypassPermissions", "plan"}
 
 // inheritAlias is what an agent may send for model or permission_mode
 // to mean "leave the choice to claude", the way the TUI's picker reads
@@ -171,18 +168,22 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 			"each with .ID, .Title, .State, .IsBlocked and .DependsOn, for a " +
 			"{{range .Subtasks}}...{{end}} block; empty when the task has none); it must " +
 			"render or the step is refused. " +
-			"model is opus, sonnet, haiku or inherit; permission_mode is default, acceptEdits, " +
-			"bypassPermissions, plan or inherit; advisor_model is fable, opus, sonnet, a full " +
-			"model id, or inherit (claude's --advisor, which turns a second-opinion advisor on " +
-			"for the step without touching the user's own advisorModel setting; claude refuses an " +
-			"unsupported pairing, such as an advisor weaker than the main model, at launch).",
+			"agent is which agent runs the step, claude (default) or codex; the next three are that " +
+			"agent's. For claude: model is opus, sonnet, haiku or inherit; permission_mode is " +
+			"default, acceptEdits, bypassPermissions, plan or inherit; advisor_model is fable, opus, " +
+			"sonnet, a full model id, or inherit (a second-opinion advisor for the step alone). For " +
+			"codex: model is one of its model ids or inherit; permission_mode is read-only, " +
+			"workspace-write, agent, agent-full-access or inherit; there is no advisor_model. " +
+			"inherit leaves the agent's own setting, and a mode that asks has the run wait for the " +
+			"user's approval.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		WorkflowID       int64  `json:"workflow_id" jsonschema:"the workflow to add the step to"`
 		Name             string `json:"name" jsonschema:"the step name, e.g. implement, review, ship"`
 		Kind             string `json:"kind,omitempty" jsonschema:"agent (default) or gate"`
 		PromptMD         string `json:"prompt_md,omitempty" jsonschema:"the step's prompt template; ignored for a gate"`
-		Model            string `json:"model,omitempty" jsonschema:"opus, sonnet, haiku, or inherit (default)"`
-		PermissionMode   string `json:"permission_mode,omitempty" jsonschema:"default, acceptEdits, bypassPermissions, plan, or inherit (default)"`
+		Agent            string `json:"agent,omitempty" jsonschema:"claude (default) or codex"`
+		Model            string `json:"model,omitempty" jsonschema:"the agent's model, or inherit (default)"`
+		PermissionMode   string `json:"permission_mode,omitempty" jsonschema:"the agent's permission mode, or inherit (default)"`
 		AdvisorModel     string `json:"advisor_model,omitempty" jsonschema:"fable, opus, sonnet, a full model id, or inherit (default)"`
 		LinkFromPrevious *bool  `json:"link_from_previous,omitempty" jsonschema:"link the previous step to this one with a done edge when it has no edges yet; defaults to true"`
 	}) (*mcp.CallToolResult, workflowGraphOut, error) {
@@ -197,12 +198,16 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 		if err != nil {
 			return nil, workflowGraphOut{}, err
 		}
-		mode, err := normalizePermissionMode(in.PermissionMode)
+		agentName, err := normalizeAgent(in.Agent)
 		if err != nil {
 			return nil, workflowGraphOut{}, err
 		}
+		mode := normalizePermissionMode(in.PermissionMode)
 		advisor, err := normalizeAdvisorModel(in.AdvisorModel)
 		if err != nil {
+			return nil, workflowGraphOut{}, err
+		}
+		if err := checkSettings(workflow.Step{Kind: kind, Agent: agentName, Model: model, PermissionMode: mode, AdvisorModel: advisor}); err != nil {
 			return nil, workflowGraphOut{}, err
 		}
 		prompt := ""
@@ -228,8 +233,8 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 		if err != nil {
 			return nil, workflowGraphOut{}, err
 		}
-		if prompt != "" || model != "" || mode != "" || advisor != "" {
-			st.PromptMD, st.Model, st.PermissionMode, st.AdvisorModel = prompt, model, mode, advisor
+		if prompt != "" || model != "" || mode != "" || advisor != "" || agentName != workflow.AgentClaude {
+			st.Agent, st.PromptMD, st.Model, st.PermissionMode, st.AdvisorModel = agentName, prompt, model, mode, advisor
 			if err := store.UpdateStep(ctx, st); err != nil {
 				return nil, workflowGraphOut{}, err
 			}
@@ -251,15 +256,18 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "update_workflow_step",
-		Description: "Change a step's name, kind, model, permission mode and/or advisor model. " +
+		Description: "Change a step's name, kind, agent, model, permission mode and/or advisor model. " +
 			"Fields left out are unchanged; send inherit for model, permission_mode or " +
-			"advisor_model to leave that choice to claude. Use set_step_prompt for the prompt.",
+			"advisor_model to leave that choice to the agent. A change of agent is refused while " +
+			"the step keeps a setting the new one does not have, so send those too. " +
+			"Use set_step_prompt for the prompt.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		StepID         int64   `json:"step_id" jsonschema:"the step id"`
 		Name           *string `json:"name,omitempty" jsonschema:"new name"`
 		Kind           *string `json:"kind,omitempty" jsonschema:"agent or gate"`
-		Model          *string `json:"model,omitempty" jsonschema:"opus, sonnet, haiku, or inherit"`
-		PermissionMode *string `json:"permission_mode,omitempty" jsonschema:"default, acceptEdits, bypassPermissions, plan, or inherit"`
+		Agent          *string `json:"agent,omitempty" jsonschema:"claude or codex"`
+		Model          *string `json:"model,omitempty" jsonschema:"the agent's model, or inherit"`
+		PermissionMode *string `json:"permission_mode,omitempty" jsonschema:"the agent's permission mode, or inherit"`
 		AdvisorModel   *string `json:"advisor_model,omitempty" jsonschema:"fable, opus, sonnet, a full model id, or inherit"`
 	}) (*mcp.CallToolResult, workflowGraphOut, error) {
 		// Every field is checked before anything is written, so a refused
@@ -271,17 +279,20 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 				return nil, workflowGraphOut{}, fmt.Errorf("unknown step kind %q; use agent or gate", *in.Kind)
 			}
 		}
-		var model, mode, advisor string
+		var agentName, model, mode, advisor string
 		var err error
+		if in.Agent != nil {
+			if agentName, err = normalizeAgent(*in.Agent); err != nil {
+				return nil, workflowGraphOut{}, err
+			}
+		}
 		if in.Model != nil {
 			if model, err = normalizeModel(*in.Model); err != nil {
 				return nil, workflowGraphOut{}, err
 			}
 		}
 		if in.PermissionMode != nil {
-			if mode, err = normalizePermissionMode(*in.PermissionMode); err != nil {
-				return nil, workflowGraphOut{}, err
-			}
+			mode = normalizePermissionMode(*in.PermissionMode)
 		}
 		if in.AdvisorModel != nil {
 			if advisor, err = normalizeAdvisorModel(*in.AdvisorModel); err != nil {
@@ -292,7 +303,28 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 		if err != nil {
 			return nil, workflowGraphOut{}, err
 		}
-		// Kind, model, permission mode and advisor model go through the
+		after := st
+		if in.Kind != nil {
+			after.Kind = kind
+		}
+		if in.Agent != nil {
+			after.Agent = agentName
+		}
+		if in.Model != nil {
+			after.Model = model
+		}
+		if in.PermissionMode != nil {
+			after.PermissionMode = mode
+		}
+		if in.AdvisorModel != nil {
+			after.AdvisorModel = advisor
+		}
+		if in.Agent != nil || in.Model != nil || in.PermissionMode != nil || in.AdvisorModel != nil {
+			if err := checkSettings(after); err != nil {
+				return nil, workflowGraphOut{}, err
+			}
+		}
+		// Kind, agent, model, permission mode and advisor model go through the
 		// per-column setters the TUI uses, so this call cannot clobber a
 		// prompt the user saved in between (UpdateStep rewrites every
 		// editable column). Only the name has no setter, so a rename alone
@@ -305,6 +337,11 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 		}
 		if in.Kind != nil {
 			if err := store.SetStepKind(ctx, in.StepID, kind); err != nil {
+				return nil, workflowGraphOut{}, err
+			}
+		}
+		if in.Agent != nil {
+			if err := store.SetStepAgent(ctx, in.StepID, agentName); err != nil {
 				return nil, workflowGraphOut{}, err
 			}
 		}
@@ -508,20 +545,37 @@ func normalizeAdvisorModel(s string) (string, error) {
 	return m, nil
 }
 
-// normalizePermissionMode maps the wire form of a step's permission mode
-// to what the store keeps, refusing anything claude would not accept.
-func normalizePermissionMode(s string) (string, error) {
-	m := strings.TrimSpace(s)
-	if m == "" || m == inheritAlias {
-		return "", nil
+// normalizeAgent maps the wire form of a step's agent to what the store
+// keeps; "" is Claude.
+func normalizeAgent(s string) (string, error) {
+	a := workflow.AgentOrDefault(strings.TrimSpace(s))
+	if !slices.Contains(workflow.Agents(), a) {
+		return "", fmt.Errorf("unknown agent %q; use one of: %s", s, strings.Join(workflow.Agents(), ", "))
 	}
-	for _, known := range permissionModes {
-		if m == known {
-			return m, nil
-		}
+	return a, nil
+}
+
+// normalizePermissionMode maps the wire form of a step's permission mode to
+// what the store keeps. Whether the step's agent has it is checkSettings'.
+func normalizePermissionMode(s string) string {
+	if m := strings.TrimSpace(s); m != inheritAlias {
+		return m
 	}
-	return "", fmt.Errorf("unknown permission mode %q; use one of: %s, or inherit",
-		s, strings.Join(permissionModes, ", "))
+	return ""
+}
+
+// checkSettings refuses settings the step's agent does not have, which would
+// fail the run long after authoring.
+func checkSettings(st workflow.Step) error {
+	// A gate's settings are kept, so they are held to the same.
+	st.Kind = workflow.StepAgent
+	problems := workflow.SettingProblems(st)
+	if len(problems) == 0 {
+		return nil
+	}
+	agent := workflow.AgentOrDefault(st.Agent)
+	return fmt.Errorf("%s; %s's permission modes are %s, or inherit",
+		strings.Join(problems, "; "), agent, strings.Join(workflow.PermissionModes(agent), ", "))
 }
 
 // fetchGraph loads and renders a whole workflow definition, the common
@@ -554,6 +608,9 @@ func fetchGraph(ctx context.Context, store Store, workflowID int64) (*mcp.CallTo
 			ID: st.ID, Name: st.Name, Kind: string(st.Kind), Position: i + 1,
 			PromptMD: st.PromptMD, Model: st.Model, PermissionMode: st.PermissionMode, AdvisorModel: st.AdvisorModel,
 			Edges: []authoredEdgeOut{},
+		}
+		if st.Kind == workflow.StepAgent {
+			row.Agent = workflow.AgentOrDefault(st.Agent)
 		}
 		for _, e := range edges {
 			if e.FromStepID != st.ID {

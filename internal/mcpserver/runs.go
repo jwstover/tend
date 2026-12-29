@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/jwstover/tend/internal/transcript"
 	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -68,6 +68,7 @@ type stepRunOut struct {
 	Iteration         int64   `json:"iteration"`
 	Finished          bool    `json:"finished"`
 	Outcome           string  `json:"outcome,omitempty"`
+	Agent             string  `json:"agent,omitempty"`
 	Model             string  `json:"model,omitempty"`
 	PermissionMode    string  `json:"permission_mode,omitempty"`
 	SessionExternalID string  `json:"session_external_id,omitempty"`
@@ -339,7 +340,7 @@ func registerRunTools(srv *mcp.Server, store Store, taskID int64) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "get_step_run_usage",
-		Description: "What a step run cost, tallied from its stream-json log: total cost, " +
+		Description: "What a step run cost, tallied from its log: total cost (Codex reports none), " +
 			"tokens (input, output, cache creation, cache read), turns, wall and API " +
 			"duration, permission denials, sub-agents spawned, how many result records the " +
 			"log holds (one per process that ran the step: more than one means the step was " +
@@ -362,23 +363,26 @@ func registerRunTools(srv *mcp.Server, store Store, taskID int64) {
 		if err != nil {
 			return nil, usageOut{}, err
 		}
-		if sr.LogPath == "" {
-			if st.Kind == workflow.StepGate {
-				return nil, usageOut{}, fmt.Errorf("step run %d is the gate %q: a gate runs no claude session and has no log", sr.ID, st.Name)
-			}
-			return nil, usageOut{}, fmt.Errorf("step run %d (%s) has no log: the step never started a claude session", sr.ID, st.Name)
-		}
-		f, err := os.Open(sr.LogPath)
+		ts, err := store.StepRunTranscripts(ctx, sr.ID)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, usageOut{}, fmt.Errorf("step run %d (%s): log %s is gone", sr.ID, st.Name, sr.LogPath)
-			}
-			return nil, usageOut{}, fmt.Errorf("step run %d (%s): opening log: %w", sr.ID, st.Name, err)
+			return nil, usageOut{}, err
 		}
-		defer f.Close()
-		u, err := usage.ParseStepLog(f)
+		if sr.LogPath == "" && len(ts) == 0 {
+			if st.Kind == workflow.StepGate {
+				return nil, usageOut{}, fmt.Errorf("step run %d is the gate %q: a gate runs no agent session and has no log", sr.ID, st.Name)
+			}
+			return nil, usageOut{}, fmt.Errorf("step run %d (%s) has no log: the step never started an agent session", sr.ID, st.Name)
+		}
+		sessions := make([]transcript.StepSession, len(ts))
+		for i, t := range ts {
+			sessions[i] = transcript.StepSession{Path: t.Path, ExternalID: t.ExternalID, Adopted: t.Adopted}
+		}
+		u, ok, err := transcript.StepUsage(sr.LogPath, sessions)
 		if err != nil {
 			return nil, usageOut{}, fmt.Errorf("step run %d (%s): %w", sr.ID, st.Name, err)
+		}
+		if !ok {
+			return nil, usageOut{}, fmt.Errorf("step run %d (%s): log %s is gone", sr.ID, st.Name, sr.LogPath)
 		}
 		out := toUsageOut(sr, st, u)
 		// Enrichment: a read error leaves it out rather than failing the tool.
@@ -445,7 +449,7 @@ func toStepRunOut(sr workflow.StepRun, st workflow.Step) stepRunOut {
 	return stepRunOut{
 		ID: sr.ID, StepID: sr.StepID, Step: st.Name, Kind: string(st.Kind),
 		Iteration: sr.Iteration, Finished: sr.Finished(), Outcome: sr.Outcome,
-		Model: sr.Model, PermissionMode: sr.PermissionMode,
+		Agent: sr.Agent, Model: sr.Model, PermissionMode: sr.PermissionMode,
 		SessionExternalID: sr.SessionExternalID, LogPath: sr.LogPath,
 		StartedAt:       fmtTime(sr.StartedAt),
 		EndedAt:         fmtTimePtr(sr.EndedAt),

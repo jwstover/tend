@@ -127,6 +127,9 @@ func (h *Host) onSession(do func(ctx context.Context, s txStore, id int64) error
 		if err != nil {
 			return nil, err
 		}
+		if err := free(ctx, s, sess); err != nil {
+			return nil, err
+		}
 		if err := do(ctx, s, sess.ID); err != nil {
 			return nil, err
 		}
@@ -254,12 +257,13 @@ func checkDir(cwd string) error {
 	return nil
 }
 
-// startHolder starts an agent under key.
-func (h *Host) startHolder(ctx context.Context, command commandFunc, key, cwd string) (*holder.Holder, error) {
+// startHolder starts an agent under key, with env added to its own.
+func (h *Host) startHolder(ctx context.Context, command commandFunc, key, cwd string, env ...string) (*holder.Holder, error) {
 	cmd, err := command(ctx)
 	if err != nil {
 		return nil, unavailable("%v", err)
 	}
+	cmd.Env = withEnv(cmd.Env, env)
 	hd, err := h.holders.Start(ctx, holder.Request{RequestID: key, Argv: cmd.Argv, Cwd: cwd, Env: cmd.Env})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -319,7 +323,11 @@ func (h *Host) ensure(ctx context.Context, sessionID int64, key string) (*driver
 			return nil, wire.Errorf(api.ErrBusy, "session %d is being started already", sess.ID)
 		}
 	}
-	hd, err := h.startHolder(ctx, a.Command, key, sess.Cwd)
+	var env []string
+	if sess.StepRunID != nil {
+		env = h.stepEnv(*sess.StepRunID)
+	}
+	hd, err := h.startHolder(ctx, a.Command, key, sess.Cwd, env...)
 	if err != nil {
 		if ctx.Err() == nil {
 			_, _ = h.store.ReleaseSession(ctx, sess.ID, key, sess.Status, err.Error())
@@ -342,6 +350,9 @@ func (h *Host) prompt(ctx context.Context, req daemon.Request) (any, error) {
 	}
 	if strings.TrimSpace(p.Text) == "" {
 		return nil, wire.Errorf(api.ErrInvalid, "a prompt needs some text")
+	}
+	if err := free(ctx, h.store, sess); err != nil {
+		return nil, err
 	}
 	defer h.lock(sess.ID)()
 	if _, ok, err := h.store.PromptByRequest(ctx, string(req.DeviceID), string(req.ID)); err != nil {
@@ -403,8 +414,17 @@ func (h *Host) resume(ctx context.Context, req daemon.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Taking over a step `claude -p` ran starts with resuming its session.
+	if id, err := number("session", p.SessionID); err == nil {
+		if _, err := h.store.AdoptStepSession(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 	sess, err := ours(ctx, h.store, p.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := free(ctx, h.store, sess); err != nil {
 		return nil, err
 	}
 	defer h.lock(sess.ID)()
@@ -434,6 +454,9 @@ func (h *Host) setOptions(ctx context.Context, req daemon.Request) (any, error) 
 	}
 	if p.Model == "" && p.Mode == "" {
 		return nil, wire.Errorf(api.ErrInvalid, "nothing to change: give a model or a mode")
+	}
+	if err := free(ctx, h.store, sess); err != nil {
+		return nil, err
 	}
 	defer h.lock(sess.ID)()
 	if sess, err = h.store.GetSession(ctx, sess.ID); err != nil {
@@ -476,6 +499,9 @@ func (h *Host) stopBackground(ctx context.Context, req daemon.Request) (any, err
 	}
 	sess, err := ours(ctx, h.store, p.SessionID)
 	if err != nil {
+		return nil, err
+	}
+	if err := free(ctx, h.store, sess); err != nil {
 		return nil, err
 	}
 	// With no agent there is nothing running, and none is started to ask.
@@ -570,9 +596,6 @@ func (h *Host) approvalList(next daemon.Handler) daemon.Handler {
 				out = l
 			}
 		}
-		if p.RunID != "" {
-			return out, nil
-		}
 		var sessionID int64
 		if p.SessionID != "" {
 			if sessionID, err = number("session", p.SessionID); err != nil {
@@ -580,7 +603,11 @@ func (h *Host) approvalList(next daemon.Handler) daemon.Handler {
 			}
 		}
 		perms, err := h.permissions(ctx, sessionID)
-		out.Approvals = append(out.Approvals, perms...)
+		for _, a := range perms {
+			if p.RunID == "" || a.RunID == p.RunID {
+				out.Approvals = append(out.Approvals, a)
+			}
+		}
 		return out, err
 	}
 }

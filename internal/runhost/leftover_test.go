@@ -14,6 +14,7 @@ import (
 	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/store"
+	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -28,6 +29,12 @@ type leftExec struct {
 }
 
 func (*leftExec) Check() error { return nil }
+
+func (*leftExec) Release(context.Context, workflow.StepRun) error { return nil }
+
+func (*leftExec) Usage(context.Context, workflow.StepRun) (usage.Tokens, error) {
+	return usage.Tokens{}, nil
+}
 
 func (x *leftExec) Run(ctx context.Context, _ runner.StepExec) (agent.HeadlessResult, error) {
 	x.mu.Lock()

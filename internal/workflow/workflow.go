@@ -167,9 +167,11 @@ type Step struct {
 	Model          string
 	PermissionMode string
 	AdvisorModel   string
-	SortOrder      int64
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	// Agent runs an agent step; "" reads as AgentClaude.
+	Agent     string
+	SortOrder int64
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // Edge routes a step's outcome to the next step. The edges leaving a step
@@ -235,6 +237,7 @@ type StepRun struct {
 	Model             string
 	PermissionMode    string
 	AdvisorModel      string
+	Agent             string
 	Input             string
 	Feedback          string
 	Outcome           string

@@ -147,6 +147,30 @@ type SessionPrompt struct {
 	State     PromptState
 	// Cancel asks for the turn to be interrupted.
 	Cancel bool
+	// Result is how the turn ended, nil while it has not, or when it was
+	// cut off with its agent.
+	Result *TurnResult
+}
+
+// TurnResult is how a turn of an agent's ended.
+type TurnResult struct {
+	// StopReason is why the agent stopped, "" when it answered with Error.
+	StopReason string `json:"stop_reason,omitempty"`
+	// Text is what it said last.
+	Text string `json:"text,omitempty"`
+	// Denials counts the tool calls it was refused.
+	Denials int    `json:"denials,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// StepTranscript is the saved conversation of one session that ran a
+// workflow step.
+type StepTranscript struct {
+	Path       string
+	ExternalID string
+	// Adopted says `claude -p` started the session, so that its step's
+	// stream-json log holds its earlier turns.
+	Adopted bool
 }
 
 // PermissionOption is one way to answer a permission request.
@@ -188,13 +212,12 @@ type TaskSession struct {
 	TaskState State
 }
 
-// Headless reports whether the session ran a workflow step under the
-// runner rather than in a terminal of its own: it has a step run and no
-// tmux session (the pane is the runner's, not claude's). Such a session
-// has no pane to attach to, and its transcript is the runner's to drive
-// while its run is live.
+// Headless reports whether the session ran a workflow step as `claude -p`,
+// as steps did before the daemon ran them as sessions of its own (Agent ""):
+// it has a step run and no tmux session. Such a session has no pane to
+// attach to and no conversation saved, only its step's log.
 func (s Session) Headless() bool {
-	return s.StepRunID != nil && s.TmuxSession == ""
+	return s.StepRunID != nil && s.TmuxSession == "" && s.Agent == ""
 }
 
 // DefaultCwd is where a new session on a task starts unless someone says

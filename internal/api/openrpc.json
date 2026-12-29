@@ -1513,6 +1513,9 @@
           "advisor_model": {
             "type": "string"
           },
+          "agent": {
+            "type": "string"
+          },
           "agent_session_id": {
             "type": "string"
           },

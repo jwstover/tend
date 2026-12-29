@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jwstover/tend/internal/acp"
@@ -23,6 +24,7 @@ import (
 	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/wire"
+	"github.com/jwstover/tend/internal/workflow"
 )
 
 // setup is what a driver needs to bring a session up.
@@ -34,6 +36,10 @@ type setup struct {
 	// model and mode are wanted at the start; "" for the agent's default
 	// model and asking mode.
 	model, mode string
+	// step is the step run of a workflow step's session, nil for any other.
+	// Its system prompt and tools stand in for the task brief's, and it is
+	// not recapped.
+	step *workflow.StepRun
 	// create makes the row of a new session, once it is ready.
 	create func(ctx context.Context, externalID, model, mode string, offset int64) (task.Session, error)
 }
@@ -58,6 +64,11 @@ type driver struct {
 	gone    chan struct{} // closed when the driver has stopped
 	err     error         // why it could not be; read after ready
 	cause   error         // why it was stopped; read after gone
+	// refused says the agent would not resume the session; read after ready.
+	refused bool
+	// busy says the agent is at work, or has something left running, which
+	// whoever waits for a turn to be over looks at.
+	busy atomic.Bool
 
 	// Owned by the driver's goroutine.
 	rec        recorder
@@ -97,6 +108,16 @@ func (d *driver) run(ctx context.Context) {
 			return
 		}
 		d.offset = sess.LogOffset
+		if sess.StepRunID != nil && d.setup.step == nil {
+			sr, err := d.h.store.GetStepRun(ctx, *sess.StepRunID)
+			if err != nil && !errors.Is(err, workflow.ErrStepRunNotFound) {
+				d.settle(err)
+				return
+			}
+			if err == nil {
+				d.setup.step = &sr
+			}
+		}
 	}
 	size, err := d.holder.LogSize()
 	if err != nil {
@@ -155,6 +176,7 @@ func (d *driver) run(ctx context.Context) {
 		case rec := <-records:
 			recap := d.conv.recapping()
 			events := d.conv.apply(rec)
+			d.busy.Store(d.conv.working() || len(d.conv.background) > 0)
 			d.record(ctx, rec)
 			if len(events) > 0 {
 				// tend's own recap does not make an idle session active.
@@ -262,6 +284,7 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 	}
 	u := task.SessionUpdate{Offset: next}
 	changed := false
+	var asked []*task.SessionPermission
 	for _, e := range events {
 		switch e.kind {
 		case evPromptSent:
@@ -277,13 +300,14 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 				continue // refused without asking
 			}
 			u.Permission, changed = permissionOf(e.rpcID, d.conv.permissions[e.rpcID]), true
+			asked = append(asked, u.Permission)
 		case evAnswered, evBackground:
 			changed = true
 		case evWithdrawn:
 			u.Withdrawn, changed = e.rpcID, true
 		case evConfig:
 			if d.isReady {
-				u.Model = d.conv.config[acp.OptionModel].CurrentValue
+				u.Model = d.model()
 				u.Mode = d.conv.config[acp.OptionMode].CurrentValue
 				changed = true
 			}
@@ -295,17 +319,33 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 	if d.isReady {
 		u.Status = d.status()
 	}
-	return d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), d.setup.sessionID, d.name(), u)
+	if err := d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), d.setup.sessionID, d.name(), u); err != nil {
+		return err
+	}
+	// A step waits on its permission with nobody watching.
+	if d.setup.step != nil && d.h.notify != nil {
+		for _, p := range asked {
+			d.h.wg.Go(func() { d.h.notify(d.h.ctx, d.setup.taskID, p.Title) })
+		}
+	}
+	return nil
 }
 
 func (d *driver) turnDone(key string, u *task.SessionUpdate) {
 	rep := d.conv.reply[key]
 	if id, ok := promptID(key); ok {
-		u.Prompt, u.PromptState, u.Turn = id, task.PromptDone, true
+		u.Prompt, u.PromptState, u.Turn = id, task.PromptDone, d.setup.step == nil
 		u.CancelPermissions = true
+		u.Result = &task.TurnResult{}
+		u.Result.Text, u.Result.Denials = d.conv.turnText()
 		if rep.err != nil {
 			message := d.explain(rep.err).Error()
-			u.PromptState, u.Error = task.PromptFailed, &message
+			u.PromptState, u.Error, u.Result.Error = task.PromptFailed, &message, message
+			return
+		}
+		var r acp.PromptResult
+		if json.Unmarshal(rep.result, &r) == nil {
+			u.Result.StopReason = r.StopReason
 		}
 		return
 	}
@@ -529,6 +569,7 @@ func (d *driver) step(ctx context.Context) (over bool) {
 func (d *driver) handshake(ctx context.Context, sess task.Session) (ready bool, err error) {
 	for _, key := range []string{keyInit, keyNew, keyResume, keyModel, keyMode} {
 		if rep, ok := d.conv.reply[key]; ok && rep.err != nil {
+			d.refused = key == keyResume && rep.err.Code != acp.CodeAuthRequired
 			return false, d.explain(rep.err)
 		}
 	}
@@ -572,13 +613,16 @@ func (d *driver) handshake(ctx context.Context, sess task.Session) (ready bool, 
 	}
 	for _, option := range []struct{ key, id, want string }{
 		{keyModel, acp.OptionModel, firstOf(d.setup.model, sess.Model)},
-		{keyMode, acp.OptionMode, firstOf(d.setup.mode, sess.Mode, d.setup.agent.DefaultMode())},
+		{keyMode, acp.OptionMode, firstOf(d.setup.mode, sess.Mode, d.defaultMode())},
 	} {
 		if _, ok := d.conv.reply[option.key]; ok {
 			if !d.conv.confirmed(option.key, option.id) {
 				return false, unavailable("the agent did not confirm %s %q, so the session was stopped before any prompt",
 					option.id, d.conv.sent[option.key])
 			}
+			continue
+		}
+		if option.key == keyModel && d.createdWith(option.want) {
 			continue
 		}
 		have, listed := d.conv.config[option.id]
@@ -588,7 +632,9 @@ func (d *driver) handshake(ctx context.Context, sess task.Session) (ready bool, 
 		want := option.want
 		if want == "" {
 			want = have.CurrentValue
-			if have.Has("default") {
+			// A step that says nothing keeps what the user's own settings
+			// give, as `claude -p` did.
+			if have.Has("default") && d.setup.step == nil {
 				want = "default"
 			}
 		}
@@ -598,6 +644,40 @@ func (d *driver) handshake(ctx context.Context, sess task.Session) (ready bool, 
 		return false, nil
 	}
 	return true, nil
+}
+
+// createdModel is the model a session was made with (stepParams), "" when
+// its model is set afterwards. Claude's adapter answers a config option with
+// its own name for a model, so a full id could not be confirmed there.
+func (d *driver) createdModel() string {
+	if d.setup.step == nil || d.setup.agent.Name() != workflow.AgentClaude {
+		return ""
+	}
+	return d.setup.step.Model
+}
+
+// createdWith reports whether the model wanted, the first of those given, is
+// the one the session was made with.
+func (d *driver) createdWith(want ...string) bool {
+	created := d.createdModel()
+	return created != "" && firstOf(want...) == created
+}
+
+// model is the session's model: the one it was made with, until another is
+// set, else what the agent says it is.
+func (d *driver) model() string {
+	if created := d.createdModel(); created != "" && !d.conv.modelSet() {
+		return created
+	}
+	return d.conv.config[acp.OptionModel].CurrentValue
+}
+
+// defaultMode is the mode of a session that asked for none.
+func (d *driver) defaultMode() string {
+	if d.setup.step != nil {
+		return ""
+	}
+	return d.setup.agent.DefaultMode()
 }
 
 // externalID is the agent's id for the session: the one it made, or the
@@ -612,7 +692,7 @@ func (d *driver) externalID(open string, result acp.SetupResult, sess task.Sessi
 // announce saves a session that has become ready, making its row if it is
 // new, and tells whoever waits.
 func (d *driver) announce(ctx context.Context, sess task.Session) error {
-	model := d.conv.config[acp.OptionModel].CurrentValue
+	model := d.model()
 	mode := d.conv.config[acp.OptionMode].CurrentValue
 	externalID := ""
 	if result, ok := d.conv.setupResult(keyNew); ok {
@@ -717,7 +797,7 @@ func (d *driver) change(ctx context.Context) error {
 	save := func() error {
 		return d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), sess.ID, d.name(), task.SessionUpdate{
 			Offset: max(d.conv.next, d.offset),
-			Model:  d.conv.config[acp.OptionModel].CurrentValue,
+			Model:  d.model(),
 			Mode:   d.conv.config[acp.OptionMode].CurrentValue,
 		})
 	}
@@ -741,6 +821,9 @@ func (d *driver) change(ctx context.Context) error {
 				_ = finish(err)
 				return err
 			}
+			continue
+		}
+		if option.id == acp.OptionModel && d.createdWith(option.want, option.have) && !d.conv.modelSet() {
 			continue
 		}
 		d.request(key, acp.MethodSetConfig, acp.SetConfigParams{

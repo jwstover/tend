@@ -24,6 +24,9 @@ import (
 // returns, and every request is recorded so a test can assert on the
 // prompt, session id and resume flag the runner asked for.
 type fakeExec struct {
+	// s is where a new session is recorded, as the real Exec does.
+	s *store.Store
+
 	mu       sync.Mutex
 	calls    []StepExec
 	handle   func(ctx context.Context, req StepExec) (agent.HeadlessResult, error)
@@ -33,6 +36,14 @@ type fakeExec struct {
 func (f *fakeExec) Check() error { return f.checkErr }
 
 func (f *fakeExec) Run(ctx context.Context, req StepExec) (agent.HeadlessResult, error) {
+	if !req.Resume && f.s != nil {
+		if err := openSession(ctx, f.s, &req); err != nil {
+			return agent.HeadlessResult{}, err
+		}
+		defer func() {
+			_ = f.s.SetSessionStatus(context.WithoutCancel(ctx), req.StepRun.SessionExternalID, task.SessionEnded)
+		}()
+	}
 	f.mu.Lock()
 	f.calls = append(f.calls, req)
 	f.mu.Unlock()
@@ -40,6 +51,35 @@ func (f *fakeExec) Run(ctx context.Context, req StepExec) (agent.HeadlessResult,
 		return success("did: " + req.Prompt), nil
 	}
 	return f.handle(ctx, req)
+}
+
+// openSession gives a step run a new session, its row and its log.
+func openSession(ctx context.Context, s *store.Store, req *StepExec) error {
+	id, err := agent.NewSessionID()
+	if err != nil {
+		return err
+	}
+	path, err := agent.StepLogPath(req.Run.ID, req.StepRun.ID)
+	if err != nil {
+		return err
+	}
+	st, err := s.GetStep(ctx, req.StepRun.StepID)
+	if err != nil {
+		return err
+	}
+	tk, err := s.GetTask(ctx, req.TaskID)
+	if err != nil {
+		return err
+	}
+	if err := s.SetStepRunLogPath(ctx, req.StepRun.ID, path); err != nil {
+		return err
+	}
+	if err := s.SetStepRunSession(ctx, req.StepRun.ID, id); err != nil {
+		return err
+	}
+	req.StepRun.SessionExternalID, req.StepRun.LogPath = id, path
+	_, err = s.CreateStepRunSession(ctx, req.StepRun.ID, req.TaskID, id, req.Run.Cwd, st.Name+" — "+tk.Title, "")
+	return err
 }
 
 func (f *fakeExec) requests() []StepExec {
@@ -84,7 +124,7 @@ func newFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatalf("CreateWorkflow: %v", err)
 	}
-	return &fixture{t: t, ctx: ctx, s: s, exec: &fakeExec{}, log: &bytes.Buffer{}, tk: tk, wf: wf, steps: map[string]workflow.Step{}}
+	return &fixture{t: t, ctx: ctx, s: s, exec: &fakeExec{s: s}, log: &bytes.Buffer{}, tk: tk, wf: wf, steps: map[string]workflow.Step{}}
 }
 
 // step adds an agent step (or a gate, with kind) carrying promptTpl.
@@ -361,34 +401,6 @@ func TestRunPromptWithoutSubtasks(t *testing.T) {
 	}
 	if reqs := f.exec.requests(); len(reqs) != 1 || reqs[0].Prompt != "[[]]() n=0" {
 		t.Errorf("prompt = %+v, want one call with prompt \"[[]]() n=0\"", reqs)
-	}
-}
-
-// While claude runs, the step's session row reads 'working': it has no
-// tmux pane for the TUI's poller to classify, so the runner is the only
-// thing that can say so. After the step it reads 'ended' as before.
-func TestRunMarksStepSessionWorkingDuringExec(t *testing.T) {
-	f := newFixture(t)
-	f.step("implement", workflow.StepAgent)
-	var midRun task.SessionStatus
-	f.exec.handle = func(_ context.Context, req StepExec) (agent.HeadlessResult, error) {
-		for _, sess := range f.sessions() {
-			if sess.ExternalID == req.StepRun.SessionExternalID {
-				midRun = sess.Status
-			}
-		}
-		return success("ok"), nil
-	}
-	run := f.run()
-
-	if err := f.runner().Run(f.ctx, run.ID, false); err != nil {
-		t.Fatalf("Run: %v\n%s", err, f.log)
-	}
-	if midRun != task.SessionWorking {
-		t.Errorf("session status during the step = %q, want working", midRun)
-	}
-	if sessions := f.sessions(); len(sessions) != 1 || sessions[0].Status != task.SessionEnded {
-		t.Errorf("sessions after the step = %+v, want one, ended", sessions)
 	}
 }
 
@@ -860,7 +872,7 @@ func blockingExec(started chan<- StepExec) func(ctx context.Context, req StepExe
 	return func(ctx context.Context, req StepExec) (agent.HeadlessResult, error) {
 		started <- req
 		<-ctx.Done()
-		return agent.HeadlessResult{}, agent.ErrKilled
+		return agent.HeadlessResult{}, errors.New("process killed")
 	}
 }
 

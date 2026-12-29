@@ -293,6 +293,11 @@ func (s *Store) SessionStatuses(ctx context.Context) (map[int64]task.SessionStat
 			continue
 		}
 		fromRun[r.TaskID] = true
+		// A step waiting for a permission to be answered has the run
+		// running all the same.
+		if r.State == string(workflow.RunRunning) && statuses[r.TaskID] == task.SessionBlocked {
+			continue
+		}
 		if r.State == string(workflow.RunPaused) {
 			if _, hasSession := statuses[r.TaskID]; hasSession {
 				continue

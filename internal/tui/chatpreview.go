@@ -56,7 +56,12 @@ func (a *app) syncChatPreview() tea.Cmd {
 			want = row.sess.ID
 		}
 	}
-	p := &a.av.chat
+	return a.followPreview(&a.av.chat, want, row.sess.Holder)
+}
+
+// followPreview follows session want into p, and stops following any other;
+// want 0 is none. holder is the agent process the session has now.
+func (a *app) followPreview(p *chatPreview, want int64, holder string) tea.Cmd {
 	if p.id != want {
 		p.follow.stop()
 		*p = chatPreview{id: want}
@@ -66,7 +71,7 @@ func (a *app) syncChatPreview() tea.Cmd {
 	}
 	cmds := []tea.Cmd{a.loadPreviewPerms(want)}
 	// Also after a stream that ended with an earlier agent process.
-	if p.follow == nil || p.follow.outlived(row.sess.Holder) {
+	if p.follow == nil || p.follow.outlived(holder) {
 		p.follow = newChatFollow(a.ctx)
 		p.failed = false
 		store, id, f, whole := a.store, want, p.follow, p.whole
@@ -95,16 +100,27 @@ func (a app) loadPreviewPerms(id int64) tea.Cmd {
 }
 
 func (a *app) applyPreviewPerms(msg chatPreviewMsg) {
-	p := &a.av.chat
-	if p.id != msg.id || len(p.perms) == 0 && len(msg.perms) == 0 {
-		return
+	for _, p := range []*chatPreview{&a.av.chat, &a.rv.chat} {
+		if p.id != msg.id || len(p.perms) == 0 && len(msg.perms) == 0 {
+			continue
+		}
+		p.perms = msg.perms
+		if p == &a.rv.chat {
+			a.renderRunLog()
+		} else {
+			a.renderAgentPane()
+		}
 	}
-	p.perms = msg.perms
-	a.renderAgentPane()
 }
 
+// applyPreviewItems folds in what a followed conversation now holds: the
+// agents view's, or the run view's.
 func (a *app) applyPreviewItems(msg chatItemsMsg) tea.Cmd {
+	inRun := msg.follow == a.rv.chat.follow
 	p := &a.av.chat
+	if inRun {
+		p = &a.rv.chat
+	}
 	p.answered = true
 	if msg.items != nil {
 		p.items = msg.items
@@ -114,6 +130,9 @@ func (a *app) applyPreviewItems(msg chatItemsMsg) tea.Cmd {
 	if f := msg.follow; f.from > 0 && (msg.offset >= f.size || msg.ended) && !shows(p.items) {
 		f.stop()
 		p.follow, p.items, p.answered, p.whole = nil, nil, false, true
+		if inRun {
+			return a.syncRunChat()
+		}
 		return a.syncChatPreview()
 	}
 	var next tea.Cmd
@@ -122,12 +141,17 @@ func (a *app) applyPreviewItems(msg chatItemsMsg) tea.Cmd {
 		next = msg.follow.next()
 	default:
 		msg.follow.done = true
-		if row, ok := a.selectedAgent(); ok {
+		if inRun {
+			msg.follow.holder = a.rv.chatSession().Holder
+		} else if row, ok := a.selectedAgent(); ok {
 			msg.follow.holder = row.sess.Holder
 		}
 		p.failed = msg.err != nil && !errors.Is(msg.err, context.Canceled)
 	}
-	if a.mode == modeAgents {
+	switch {
+	case inRun && a.mode == modeRun:
+		a.renderRunLog()
+	case !inRun && a.mode == modeAgents:
 		a.renderAgentPane()
 	}
 	return next
@@ -148,17 +172,22 @@ func shows(items []api.TranscriptItem) bool {
 // chatPreviewLines is the end of the selected session's conversation at the
 // pane's width.
 func (a *app) chatPreviewLines(row agentRow, width int) []string {
-	s, p := a.styles, &a.av.chat
+	return a.conversationLines(&a.av.chat, row.sess.Session, width)
+}
+
+// conversationLines renders the end of the conversation p follows, sess's.
+func (a *app) conversationLines(p *chatPreview, sess task.Session, width int) []string {
+	s := a.styles
 	note := func(text string) []string { return []string{"  " + s.Muted.Render(text)} }
-	if p.id != row.sess.ID {
+	if p.id != sess.ID {
 		return note("loading conversation" + s.Glyphs.Ellipsis)
 	}
 	inner := max(width-3, 20)
 	if p.cache == nil || p.cache.width != inner {
 		p.cache = newChatCache(inner)
 	}
-	p.cache.cwd = row.sess.Cwd
-	running, stopped := p.cache.running(p.items, row.sess.Holder)
+	p.cache.cwd = sess.Cwd
+	running, stopped := p.cache.running(p.items, sess.Holder)
 	entries := p.cache.entries(p.items, stopped, running)
 
 	var blocks [][]string

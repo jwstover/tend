@@ -32,8 +32,50 @@ const (
 	keyStopBg  = "b:" // + what asked for it + ":" + the background task id
 )
 
-// maxRecapText bounds what is kept of an agent's recap.
-const maxRecapText = 16 << 10
+// maxRecapText bounds what is kept of an agent's recap, and maxTurnText of
+// what it says at the end of a turn.
+const (
+	maxRecapText = 16 << 10
+	maxTurnText  = 64 << 10
+)
+
+// sdkResult is what claude says of a turn, when asked to be sent it.
+type sdkResult struct {
+	Type              string            `json:"type"`
+	Result            string            `json:"result"`
+	PermissionDenials []json.RawMessage `json:"permission_denials"`
+}
+
+// refuses reports whether answer to p turns the tool call down.
+func refuses(p permission, answer json.RawMessage) bool {
+	var r struct {
+		Outcome struct {
+			OptionID string `json:"optionId"`
+		} `json:"outcome"`
+	}
+	if json.Unmarshal(answer, &r) != nil || r.Outcome.OptionID == "" {
+		return false
+	}
+	for _, o := range p.params.Options {
+		if o.OptionID == r.Outcome.OptionID {
+			return strings.HasPrefix(o.Kind, "reject")
+		}
+	}
+	return false
+}
+
+// turnText is what the agent ended the turn saying, and how many tool calls
+// it was refused in it.
+func (c *conversation) turnText() (text string, denials int) {
+	text, denials = c.said.String(), c.rejected
+	if c.result != nil {
+		if c.result.Result != "" {
+			text = c.result.Result
+		}
+		denials = max(denials, len(c.result.PermissionDenials))
+	}
+	return text, denials
+}
 
 type reply struct {
 	result json.RawMessage
@@ -60,9 +102,15 @@ type conversation struct {
 	turn       string
 	lastPrompt string // the id of the last prompt sent, for the recap's key
 	text       strings.Builder
-	signedOut  bool
-	ended      *holder.End
-	next       int64 // the log offset after the last record folded
+	// How the turn under way is going, for a workflow step: what the agent
+	// has said since its last tool call, what claude reported as the turn's
+	// result, and the permissions refused in it.
+	said      strings.Builder
+	result    *sdkResult
+	rejected  int
+	signedOut bool
+	ended     *holder.End
+	next      int64 // the log offset after the last record folded
 }
 
 func newConversation() *conversation {
@@ -135,6 +183,9 @@ func (c *conversation) toAgent(key string, line []byte) []event {
 	if m.Method == "" { // an answer to the agent
 		rpcID := compact(m.ID)
 		c.sent[key] = ""
+		if p, ok := c.permissions[rpcID]; ok && refuses(p, m.Result) {
+			c.rejected++
+		}
 		delete(c.permissions, rpcID)
 		delete(c.unsupported, rpcID)
 		return []event{{kind: evAnswered, key: key, rpcID: rpcID}}
@@ -149,6 +200,8 @@ func (c *conversation) toAgent(key string, line []byte) []event {
 	if m.Method == acp.MethodPrompt {
 		c.turn = key
 		c.text.Reset()
+		c.said.Reset()
+		c.result, c.rejected = nil, 0
 		if id, ok := strings.CutPrefix(key, keyPrompt); ok {
 			c.lastPrompt = id
 		}
@@ -196,6 +249,15 @@ func (c *conversation) fromAgent(line []byte) []event {
 
 func (c *conversation) notification(m acp.Message) []event {
 	switch m.Method {
+	case acp.MethodSDKMessage:
+		var p acp.SDKMessageParams
+		if json.Unmarshal(m.Params, &p) != nil {
+			return nil
+		}
+		var r sdkResult
+		if json.Unmarshal(p.Message, &r) == nil && r.Type == "result" {
+			c.result = &r
+		}
 	case acp.MethodAuthStatus:
 		var p acp.AuthStatusParams
 		if json.Unmarshal(m.Params, &p) == nil {
@@ -220,10 +282,17 @@ func (c *conversation) notification(m acp.Message) []event {
 		switch u.SessionUpdate {
 		case acp.UpdateMessageChunk:
 			var content acp.Content
-			if c.recapping() && c.text.Len() < maxRecapText &&
-				json.Unmarshal(u.Content, &content) == nil {
+			if json.Unmarshal(u.Content, &content) != nil {
+				return nil
+			}
+			if c.recapping() && c.text.Len() < maxRecapText {
 				c.text.WriteString(content.Text)
 			}
+			if c.said.Len() < maxTurnText {
+				c.said.WriteString(content.Text)
+			}
+		case acp.UpdateToolCall:
+			c.said.Reset()
 		case acp.UpdateTaskSpawned:
 			if u.AsyncTaskID != "" {
 				c.background[u.AsyncTaskID] = backgroundTask{turn: u.TaskType == acp.TaskTypeTurn, canStop: u.CanStop}
@@ -277,6 +346,15 @@ func (c *conversation) setupResult(key string) (acp.SetupResult, bool) {
 
 // confirmed reports whether the agent answered the setting of an option
 // under key by saying the option now has the value sent.
+func (c *conversation) modelSet() bool {
+	for key := range c.sent {
+		if key == keyModel || (strings.HasPrefix(key, keyOption) && strings.HasSuffix(key, ":model")) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *conversation) confirmed(key, option string) bool {
 	rep, ok := c.reply[key]
 	if !ok || rep.err != nil {

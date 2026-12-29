@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,40 +15,35 @@ import (
 	"github.com/jwstover/tend/internal/workflow"
 )
 
-// takeoverRecord is what the takeoverResume stub saw: the session handed
-// over and the ref it was marked with. backgrounded shapes the returning
-// message, as a user detaching from the session would.
-type takeoverRecord struct {
-	sess         task.Session
-	ref          takeoverRef
-	calls        int
-	backgrounded bool
-}
-
-// stubTakeoverResume replaces the interactive resume with one that records
-// the call and yields the message a returning session would, so the
-// takeover flow can be driven end to end without claude or tmux.
-func stubTakeoverResume(t *testing.T) *takeoverRecord {
-	t.Helper()
-	rec := &takeoverRecord{}
-	prev := takeoverResume
-	takeoverResume = func(sess task.Session, dbPath, _, _ string, ref takeoverRef) tea.Cmd {
-		rec.sess, rec.ref = sess, ref
-		rec.calls++
-		return func() tea.Msg {
-			return sessionResumedMsg{sessionRowID: sess.ID, taskID: sess.TaskID, cwd: sess.Cwd,
-				externalID: sess.ExternalID, takeover: ref, backgrounded: rec.backgrounded}
-		}
+// tookOver is the step the chat view on screen is taking over, if any.
+func tookOver(m tea.Model) takeoverRef {
+	if a := m.(app); a.mode == modeChat {
+		return a.chat.takeover
 	}
-	t.Cleanup(func() { takeoverResume = prev })
-	return rec
+	return takeoverRef{}
 }
 
-// takeoverReturn is the message the flow sees when the taken-over session
-// returns cleanly, for tests that start from an already-paused run.
-func takeoverReturn(l liveRun, sessRowID int64) sessionResumedMsg {
-	return sessionResumedMsg{sessionRowID: sessRowID, taskID: l.tk.ID, cwd: l.run.Cwd,
-		externalID: l.stepRun.SessionExternalID, takeover: takeoverRef{runID: l.run.ID, stepRunID: l.stepRun.ID}}
+// leaveStepChat leaves the chat view from its prompt box.
+func leaveStepChat(t *testing.T, m tea.Model) tea.Model {
+	t.Helper()
+	m = drive(t, m, esc())
+	return drive(t, m, keyPress('q'))
+}
+
+// takeoverBack opens the step's conversation as a takeover and leaves it,
+// for tests that start from an already-paused run.
+func takeoverBack(t *testing.T, m tea.Model, l liveRun, sessRowID int64) tea.Model {
+	t.Helper()
+	a := m.(app)
+	if err := a.store.SetSessionStatus(context.Background(), l.stepRun.SessionExternalID, task.SessionIdle); err != nil {
+		t.Fatalf("SetSessionStatus: %v", err)
+	}
+	sess, err := a.store.GetSession(context.Background(), sessRowID)
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	m = drive(t, m, takeoverChatMsg{sess: sess, ref: takeoverRef{runID: l.run.ID, stepRunID: l.stepRun.ID}})
+	return leaveStepChat(t, m)
 }
 
 // stepSessionRow finds the step's session row.
@@ -65,33 +62,44 @@ func stepSessionRow(t *testing.T, l liveRun, m tea.Model) task.Session {
 	return task.Session{}
 }
 
-// The acceptance path: `t` on a running step pauses the run, waits for the
-// runner to let go, resumes the step's session as a takeover, and on return
+// The acceptance path: `t` on a running step pauses the run, waits for it
+// to let go, opens the step's conversation as a takeover, and on leaving it
 // offers the picker; "continue the run" asks for the outcome and a
 // deliverable, records them on the step run and starts a fresh runner.
 func TestTakeoverPausesRunThenFinishesStepByHand(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	rec := stubTakeoverResume(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
 	m = drive(t, m, tea.WindowSizeMsg{Width: 140, Height: 40})
 	m = drive(t, m, refreshMsg{})
 	m = openRun(t, m)
 
+	if err := s.SetSessionStatus(ctx, l.stepRun.SessionExternalID, task.SessionIdle); err != nil {
+		t.Fatalf("SetSessionStatus: %v", err)
+	}
+	row := stepSessionRow(t, l, m).ID
 	m = drive(t, m, keyPress('t'))
 	if run, _ := s.GetRun(ctx, l.run.ID); run.State != workflow.RunPaused {
 		t.Fatalf("run state = %s after t, want paused", run.State)
 	}
-	if rec.calls != 1 || rec.ref != (takeoverRef{runID: l.run.ID, stepRunID: l.stepRun.ID}) || rec.sess.ExternalID != l.stepRun.SessionExternalID {
-		t.Fatalf("takeover resume = %+v (%d calls), want the step's session marked with its run and step run", rec, rec.calls)
+	if got := tookOver(m); got != (takeoverRef{runID: l.run.ID, stepRunID: l.stepRun.ID}) || m.(app).chat.id != row {
+		t.Fatalf("chat = %+v on session %d, want the step's session marked with its run and step run", got, m.(app).chat.id)
 	}
+	// A step `claude -p` ran is taken on by the daemon first.
+	if !slices.Contains(testSessions.calls, "resume") {
+		t.Errorf("session calls = %v, want the old step's session resumed", testSessions.calls)
+	}
+	// Its conversation is where the typing goes.
+	m = typeText(t, m, "also add a test")
+	m = drive(t, m, enter())
+	if !slices.Contains(testSessions.calls, "prompt "+strconv.FormatInt(row, 10)+" also add a test") {
+		t.Errorf("session calls = %v, want the typed prompt sent", testSessions.calls)
+	}
+	m = leaveStepChat(t, m)
 	a := m.(app)
 	if !a.takeover.open || a.takeover.stage != takeoverChoose || a.takeover.stepRun.ID != l.stepRun.ID {
 		t.Fatalf("takeover picker = %+v, want it open on the step's choices", a.takeover)
-	}
-	if a.pendingRecaps != 0 {
-		t.Errorf("pendingRecaps = %d, want no recap fired for a takeover return", a.pendingRecaps)
 	}
 	content := ansi.Strip(m.View().Content)
 	for _, want := range []string{"back from implement", "is paused", "1 continue the run", "2 hand the step back",
@@ -163,7 +171,7 @@ func TestTakeoverContinueWithoutEdgesSkipsOutcomeStage(t *testing.T) {
 		}
 	}
 	m = drive(t, m, refreshMsg{})
-	m = drive(t, m, takeoverReturn(l, stepSessionRow(t, l, m).ID))
+	m = takeoverBack(t, m, l, stepSessionRow(t, l, m).ID)
 	if !m.(app).takeover.open {
 		t.Fatal("picker did not open")
 	}
@@ -187,7 +195,7 @@ func TestTakeoverFinishedStepOffersContinueOnly(t *testing.T) {
 	}
 	m = drive(t, m, tea.WindowSizeMsg{Width: 140, Height: 40})
 	m = drive(t, m, refreshMsg{})
-	m = drive(t, m, takeoverReturn(l, stepSessionRow(t, l, m).ID))
+	m = takeoverBack(t, m, l, stepSessionRow(t, l, m).ID)
 
 	a := m.(app)
 	if !a.takeover.open || len(a.takeover.items) != 2 {
@@ -217,7 +225,7 @@ func TestTakeoverHandBackResumesRunner(t *testing.T) {
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	m = drive(t, m, refreshMsg{})
-	m = drive(t, m, takeoverReturn(l, stepSessionRow(t, l, m).ID))
+	m = takeoverBack(t, m, l, stepSessionRow(t, l, m).ID)
 
 	m = drive(t, m, keyPress('2'))
 	if !testDaemon.sentOn(l.run.ID) {
@@ -240,7 +248,7 @@ func TestTakeoverRerunClearsStepSession(t *testing.T) {
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	m = drive(t, m, refreshMsg{})
-	m = drive(t, m, takeoverReturn(l, stepSessionRow(t, l, m).ID))
+	m = takeoverBack(t, m, l, stepSessionRow(t, l, m).ID)
 
 	m = drive(t, m, keyPress('3'))
 	waitFor(t, "step session cleared", func() bool {
@@ -263,7 +271,7 @@ func TestTakeoverPickerTypeToFilter(t *testing.T) {
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	m = drive(t, m, refreshMsg{})
-	m = drive(t, m, takeoverReturn(l, stepSessionRow(t, l, m).ID))
+	m = takeoverBack(t, m, l, stepSessionRow(t, l, m).ID)
 	if !m.(app).takeover.open {
 		t.Fatal("picker did not open")
 	}
@@ -300,7 +308,7 @@ func TestTakeoverAbandonCancelsAndEscLeavesPaused(t *testing.T) {
 	m = drive(t, m, refreshMsg{})
 	row := stepSessionRow(t, l, m).ID
 
-	m = drive(t, m, takeoverReturn(l, row))
+	m = takeoverBack(t, m, l, row)
 	m = drive(t, m, esc())
 	a := m.(app)
 	if a.takeover.open || !strings.Contains(a.status.text, "stays paused") {
@@ -310,7 +318,7 @@ func TestTakeoverAbandonCancelsAndEscLeavesPaused(t *testing.T) {
 		t.Fatalf("run state = %s after esc, want paused", run.State)
 	}
 
-	m = drive(t, m, takeoverReturn(l, row))
+	m = takeoverBack(t, m, l, row)
 	m = drive(t, m, keyPress('4'))
 	waitFor(t, "run cancelled", func() bool {
 		run, err := s.GetRun(ctx, l.run.ID)
@@ -319,22 +327,31 @@ func TestTakeoverAbandonCancelsAndEscLeavesPaused(t *testing.T) {
 	_ = m
 }
 
-// A backgrounded takeover session is still a live claude on the step's
-// transcript, so no picker opens and the run stays paused.
-func TestTakeoverBackgroundedKeepsRunPaused(t *testing.T) {
+// An agent still at work when the chat is left keeps the run paused, with
+// no picker: nothing may drive the step under it.
+func TestTakeoverLeftWhileWorkingKeepsRunPaused(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, false)
-	rec := stubTakeoverResume(t)
-	rec.backgrounded = true
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
 	m = drive(t, m, refreshMsg{})
 	m = openRun(t, m)
 
 	m = drive(t, m, keyPress('t'))
+	if !tookOver(m).set() {
+		t.Fatal("t did not open the step's conversation")
+	}
+	if err := s.SetSessionStatus(ctx, l.stepRun.SessionExternalID, task.SessionWorking); err != nil {
+		t.Fatalf("SetSessionStatus: %v", err)
+	}
+	m = drive(t, m, m.(app).loadChatSession()())
+	// A working session has a holder keeping its agent.
+	held := m.(app)
+	held.chat.sess.Holder = "h"
+	m = leaveStepChat(t, held)
 	a := m.(app)
-	if a.takeover.open || !strings.Contains(a.status.text, "stays paused") {
-		t.Errorf("picker open=%v status=%+v, want no picker and a stays-paused flash", a.takeover.open, a.status)
+	if a.mode != modeRun || a.takeover.open || !strings.Contains(a.status.text, "stays paused") {
+		t.Errorf("mode=%v picker open=%v status=%+v, want the run view, no picker and a stays-paused flash", a.mode, a.takeover.open, a.status)
 	}
 	if run, _ := s.GetRun(ctx, l.run.ID); run.State != workflow.RunPaused {
 		t.Errorf("run state = %s, want paused", run.State)
@@ -353,7 +370,7 @@ func TestTakeoverReturnAfterRunMovedOnFlashes(t *testing.T) {
 	if ok, err := s.ClaimRun(ctx, l.run.ID); err != nil || !ok {
 		t.Fatalf("ClaimRun = (%v, %v)", ok, err)
 	}
-	m = drive(t, m, takeoverReturn(l, row))
+	m = takeoverBack(t, m, l, row)
 	a := m.(app)
 	if a.takeover.open || !strings.Contains(a.status.text, "a runner already has it") {
 		t.Errorf("picker open=%v status=%+v, want no picker and a note that a runner has the run", a.takeover.open, a.status)
@@ -365,7 +382,6 @@ func TestTakeoverReturnAfterRunMovedOnFlashes(t *testing.T) {
 func TestTakeoverRefusals(t *testing.T) {
 	ctx := context.Background()
 	stubRunnerAlive(t, true)
-	rec := stubTakeoverResume(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunRunning)
 	m = drive(t, m, refreshMsg{})
@@ -378,8 +394,8 @@ func TestTakeoverRefusals(t *testing.T) {
 	t.Cleanup(func() { runnerStopTimeout, runnerStopPoll = prevTimeout, prevPoll })
 	m = drive(t, m, keyPress('t'))
 	a := m.(app)
-	if !a.status.isErr || !strings.Contains(a.status.text, "has not stopped") || rec.calls != 0 {
-		t.Errorf("status = %+v, calls = %d; want a runner-not-stopped error and no resume", a.status, rec.calls)
+	if !a.status.isErr || !strings.Contains(a.status.text, "has not stopped") || a.mode == modeChat {
+		t.Errorf("status = %+v, mode = %v; want a runner-not-stopped error and no chat", a.status, a.mode)
 	}
 	if run, _ := s.GetRun(ctx, l.run.ID); run.State != workflow.RunPaused {
 		t.Errorf("run state = %s, want paused even though the takeover gave up", run.State)
@@ -407,30 +423,31 @@ func TestTakeoverRefusals(t *testing.T) {
 	if a := m.(app); !strings.Contains(a.status.text, "approve (a) or reject (x)") {
 		t.Errorf("status = %+v, want a gate refusal pointing at a/x", a.status)
 	}
-	if rec.calls != 0 {
-		t.Errorf("takeover resume called %d times, want none", rec.calls)
+	if m.(app).mode == modeChat {
+		t.Error("a refused takeover opened the chat")
 	}
 }
 
 // `r` on a paused run's step session from the session picker is the same
-// takeover: it is marked with the run and step run so the picker opens on
-// return, and the ordinary recap does not fire.
+// takeover: the picker opens on leaving its conversation.
 func TestResumeStepSessionOfPausedRunIsTakeover(t *testing.T) {
 	stubRunnerAlive(t, false)
-	rec := stubTakeoverResume(t)
 	m, s := newTestApp(t)
 	l := newLiveRun(t, s, workflow.RunPaused)
+	if err := s.SetSessionStatus(context.Background(), l.stepRun.SessionExternalID, task.SessionIdle); err != nil {
+		t.Fatalf("SetSessionStatus: %v", err)
+	}
 	m = drive(t, m, refreshMsg{})
 	m = stepR(t, m)
 	if !m.(app).sessionPicker.open {
 		t.Fatal("session picker not open")
 	}
 	m = drive(t, m, keyPress('1'))
-	if rec.calls != 1 || rec.ref != (takeoverRef{runID: l.run.ID, stepRunID: l.stepRun.ID}) {
-		t.Fatalf("takeover resume = %+v (%d calls), want the step session resumed as a takeover", rec, rec.calls)
+	if got := tookOver(m); got != (takeoverRef{runID: l.run.ID, stepRunID: l.stepRun.ID}) {
+		t.Fatalf("chat takeover = %+v, want the step session opened as a takeover", got)
 	}
-	a := m.(app)
-	if !a.takeover.open || a.pendingRecaps != 0 {
-		t.Errorf("picker open=%v pendingRecaps=%d, want the picker and no recap", a.takeover.open, a.pendingRecaps)
+	m = leaveStepChat(t, m)
+	if !m.(app).takeover.open {
+		t.Errorf("leaving the conversation did not offer the picker: %+v", m.(app).status)
 	}
 }

@@ -161,6 +161,7 @@ type StepRun struct {
 	StepName       string     `json:"step_name"`
 	StepKind       StepKind   `json:"step_kind"`
 	Iteration      int64      `json:"iteration"`
+	Agent          string     `json:"agent,omitempty"`
 	AgentSessionID string     `json:"agent_session_id,omitempty"`
 	PromptRendered string     `json:"prompt_rendered,omitempty"`
 	SystemPrompt   string     `json:"system_prompt,omitempty"`

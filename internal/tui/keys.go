@@ -57,6 +57,7 @@ type keyMap struct {
 	// pane `n`, `e` and `dd` add, edit and delete an edge.
 	Workflows      key.Binding // open the view
 	Duplicate      key.Binding // copy the selected workflow under a new name
+	StepAgent      key.Binding // agent picker for the selected step
 	StepModel      key.Binding // model picker for the selected step
 	StepPermission key.Binding // permission-mode picker for the selected step
 	StepAdvisor    key.Binding // advisor picker for the selected step
@@ -184,6 +185,7 @@ func defaultKeyMap() keyMap {
 
 		Workflows:      key.NewBinding(key.WithKeys("W"), key.WithHelp("W", "workflows")),
 		Duplicate:      key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "duplicate")),
+		StepAgent:      key.NewBinding(key.WithKeys("o"), key.WithHelp("o", "agent")),
 		StepModel:      key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "model")),
 		StepPermission: key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "permission mode")),
 		StepAdvisor:    key.NewBinding(key.WithKeys("a"), key.WithHelp("a", "advisor")),

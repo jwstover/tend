@@ -579,6 +579,12 @@ func (a app) killSelectedAgent() tea.Cmd {
 			func() error { return a.store.SetSessionStatus(a.ctx, sess.ExternalID, task.SessionEnded) })
 	}
 	if sess.Agent != "" {
+		// A step a run is running is stopped through its run.
+		if sess.StepRunID != nil && row.run != nil && !row.run.State.Terminal() && row.run.State != workflow.RunPaused {
+			runID := row.run.ID
+			return a.mutate(flash{kind: flashDone, text: fmt.Sprintf("run %d cancelled — its step is being stopped", runID)},
+				func() error { return a.runs.Cancel(a.ctx, runID) })
+		}
 		if sess.Status == task.SessionEnded {
 			return statusCmd(flash{text: "session already ended"})
 		}
@@ -720,8 +726,8 @@ func (a app) agentListLines(width int) []string {
 		if r.sess.Agent != "" {
 			right = sessionKind(r.sess.Session) + " · " + right
 		}
-		if r.headless() {
-			right = "headless · " + right
+		if r.sess.StepRunID != nil {
+			right = "step · " + right
 		}
 		labelStyle, taskStyle := s.Dimmed, s.Faint
 		switch {

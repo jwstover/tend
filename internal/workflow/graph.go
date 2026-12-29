@@ -202,6 +202,9 @@ func Validate(steps []Step, edges []Edge) []Problem {
 				add(st, "%q loops back to %s with no max iterations", e.Outcome, steps[to].Name)
 			}
 		}
+		for _, msg := range SettingProblems(st) {
+			add(st, "%s", msg)
+		}
 		if st.Kind == StepAgent {
 			if err := ValidatePrompt(st.PromptMD); err != nil {
 				add(st, "%v", err)

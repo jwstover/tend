@@ -70,6 +70,7 @@ type Store interface {
 	ListStepRunsForRun(ctx context.Context, runID int64) ([]workflow.StepRun, error)
 	// ListStepRunEvents is the OpenTelemetry enrichment for one step run
 	// (tend task #31); empty for runs from before it, or that never flushed.
+	StepRunTranscripts(ctx context.Context, stepRunID int64) ([]task.StepTranscript, error)
 	ListStepRunEvents(ctx context.Context, stepRunID int64) ([]workflow.StepEvent, error)
 
 	// The workflow authoring tools (workflows.go), available to every
@@ -84,6 +85,7 @@ type Store interface {
 	AddStep(ctx context.Context, workflowID int64, name string, kind workflow.StepKind) (workflow.Step, error)
 	UpdateStep(ctx context.Context, st workflow.Step) error
 	SetStepKind(ctx context.Context, id int64, kind workflow.StepKind) error
+	SetStepAgent(ctx context.Context, id int64, agent string) error
 	SetStepModel(ctx context.Context, id int64, model string) error
 	SetStepPermissionMode(ctx context.Context, id int64, mode string) error
 	SetStepAdvisorModel(ctx context.Context, id int64, model string) error

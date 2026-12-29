@@ -138,7 +138,7 @@ func (f *chatFollow) next() tea.Cmd {
 }
 
 func (a *app) applyChatItems(msg chatItemsMsg) tea.Cmd {
-	if msg.follow == a.av.chat.follow && msg.follow != nil {
+	if msg.follow != nil && (msg.follow == a.av.chat.follow || msg.follow == a.rv.chat.follow) {
 		return a.applyPreviewItems(msg)
 	}
 	// A stream of a view since left, or replaced.

@@ -26,7 +26,6 @@ import (
 	"github.com/jwstover/tend/internal/daemon"
 	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/runhost"
-	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/sessionhost"
 	"github.com/jwstover/tend/internal/store"
 )
@@ -92,8 +91,11 @@ func runDaemon(ctx context.Context, dbPath string) error {
 
 		AnswerTimeout: answer,
 		StopTimeout:   time.Second,
+		Notify: func(_ context.Context, _ int64, asked string) {
+			_ = os.WriteFile(dbPath+".notified", []byte(asked), 0o600)
+		},
 	})
-	runs := runhost.New(&runner.ProcExec{}, log)
+	runs := runhost.New(sessions.Steps(), log)
 	return daemon.Run(ctx, sessions.Options(runs.Options(daemon.Options{
 		DBPath: dbPath, Version: "1.0.0", Logger: log, PollInterval: 50 * time.Millisecond,
 		Open: func(ctx context.Context, dbPath string) (daemon.Database, error) {
@@ -105,7 +107,6 @@ func runDaemon(ctx context.Context, dbPath string) error {
 			if err != nil {
 				return daemon.Database{}, err
 			}
-			runs.Attach(s)
 			m, err := holder.NewManager(dbPath, log)
 			if err != nil {
 				return daemon.Database{}, err
@@ -115,6 +116,7 @@ func runDaemon(ctx context.Context, dbPath string) error {
 				return daemon.Database{}, err
 			}
 			sessions.Attach(s, dbPath, m, found)
+			runs.Attach(s)
 			return daemon.Database{Changes: w, Requests: s, Close: func() error {
 				sessions.Close()
 				return errors.Join(w.Close(), s.Close())
@@ -230,8 +232,11 @@ func runFake() {
 			}
 			go f.turn(m.ID, text)
 		case "_session/async_task/stop":
+			// Looked at before the ask is recorded, which the test waits
+			// for before it takes the flag away.
+			refuse := flag("refuse-stop")
 			record("stops.txt", p.AsyncTaskID)
-			if flag("refuse-stop") {
+			if refuse {
 				f.reply(m.ID, map[string]any{"stopped": false})
 				continue
 			}

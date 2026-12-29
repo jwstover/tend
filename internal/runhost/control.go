@@ -41,6 +41,8 @@ type ControlStore interface {
 	GetApproval(ctx context.Context, id int64) (workflow.Approval, error)
 	OpenApprovals(ctx context.Context, runID int64) ([]workflow.Approval, error)
 	SetApprovalDevice(ctx context.Context, id int64, deviceID string) error
+	StepRunSessions(ctx context.Context, stepRunID int64) ([]task.Session, error)
+	EndSession(ctx context.Context, id int64) error
 }
 
 // Control changes runs. Every change is a write to the database: the
@@ -160,10 +162,29 @@ func (c Control) Pause(ctx context.Context, id int64) error {
 
 // Cancel ends a run as cancelled.
 func (c Control) Cancel(ctx context.Context, id int64) error {
-	if _, err := c.live(ctx, id); err != nil {
+	run, err := c.live(ctx, id)
+	if err != nil {
 		return err
 	}
-	return c.Store.SetRunState(ctx, id, workflow.RunCancelled)
+	if err := c.Store.SetRunState(ctx, id, workflow.RunCancelled); err != nil {
+		return err
+	}
+	// A paused step keeps its session, which nothing else would end.
+	if run.CurrentStepRunID == nil {
+		return nil
+	}
+	sessions, err := c.Store.StepRunSessions(ctx, *run.CurrentStepRunID)
+	if err != nil {
+		return err
+	}
+	for _, s := range sessions {
+		if s.Agent != "" && s.Status != task.SessionEnded {
+			if err := c.Store.EndSession(ctx, s.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // restart clears the current step's session, when it is unfinished, so the

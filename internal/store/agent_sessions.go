@@ -9,6 +9,7 @@ import (
 
 	"github.com/jwstover/tend/internal/store/gen"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/transcript"
 )
 
 // ---- sessions the daemon runs over ACP ------------------------------------
@@ -78,7 +79,7 @@ func (s *Store) CreateAgentSession(ctx context.Context, n task.Session, startReq
 		row, err := q.CreateAgentSession(ctx, gen.CreateAgentSessionParams{
 			TaskID: n.TaskID, ExternalID: n.ExternalID, Cwd: n.Cwd, Label: n.Label, Agent: n.Agent,
 			Model: n.Model, Mode: n.Mode, StartedBy: n.StartedBy, Holder: n.Holder, LogOffset: n.LogOffset,
-			StartRequest: startRequest, Status: string(n.Status),
+			StartRequest: startRequest, Status: string(n.Status), WorkflowStepRunID: toNullInt64(n.StepRunID),
 		})
 		if err != nil {
 			return fmt.Errorf("inserting a session for task %d: %w", n.TaskID, err)
@@ -98,10 +99,83 @@ func (s *Store) CreateAgentSession(ctx context.Context, n task.Session, startReq
 			}
 			row.Status = string(task.SessionWorking)
 		}
+		// In the same transaction, so that a step run never has a session
+		// it does not know of: it would be started a second time.
+		if n.StepRunID != nil {
+			if err := q.SetStepRunSession(ctx, gen.SetStepRunSessionParams{SessionExternalID: n.ExternalID, ID: *n.StepRunID}); err != nil {
+				return err
+			}
+			if err := q.SetStepRunLogPath(ctx, gen.SetStepRunLogPathParams{
+				LogPath: transcript.Path(s.path, transcriptName(row.ID, startRequest)), ID: *n.StepRunID,
+			}); err != nil {
+				return err
+			}
+		}
 		out, err = sessionToDomain(row)
 		return err
 	})
 	return out, err
+}
+
+// StepRunSessions lists the sessions that ran a step run, oldest first.
+func (s *Store) StepRunSessions(ctx context.Context, stepRunID int64) ([]task.Session, error) {
+	rows, err := s.q.ListStepRunSessions(ctx, toNullInt64(&stepRunID))
+	if err != nil {
+		return nil, fmt.Errorf("listing the sessions of step run %d: %w", stepRunID, err)
+	}
+	return sessionsToDomain(rows)
+}
+
+// StepRunTranscripts is where the conversations of a step run are saved,
+// oldest first.
+func (s *Store) StepRunTranscripts(ctx context.Context, stepRunID int64) ([]task.StepTranscript, error) {
+	rows, err := s.q.ListStepRunSessions(ctx, toNullInt64(&stepRunID))
+	if err != nil {
+		return nil, fmt.Errorf("listing the sessions of step run %d: %w", stepRunID, err)
+	}
+	var out []task.StepTranscript
+	for _, r := range rows {
+		if r.Agent != "" {
+			out = append(out, task.StepTranscript{
+				Path:       transcript.Path(s.path, transcriptName(r.ID, r.StartRequest)),
+				ExternalID: r.ExternalID, Adopted: r.StartRequest == "",
+			})
+		}
+	}
+	return out, nil
+}
+
+// SessionPrompts lists a session's prompts, oldest first.
+func (s *Store) SessionPrompts(ctx context.Context, sessionID int64) ([]task.SessionPrompt, error) {
+	rows, err := s.q.ListSessionPrompts(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("listing the prompts of session %d: %w", sessionID, err)
+	}
+	out := make([]task.SessionPrompt, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, promptToDomain(r))
+	}
+	return out, nil
+}
+
+// AdoptStepSession makes a step session `claude -p` ran one the daemon runs
+// over ACP. It reports false when it is not such a session.
+func (s *Store) AdoptStepSession(ctx context.Context, id int64) (bool, error) {
+	n, err := s.q.AdoptStepSession(ctx, id)
+	if err != nil {
+		return false, fmt.Errorf("taking over session %d: %w", id, err)
+	}
+	return n > 0, nil
+}
+
+// SetStepSessionOptions sets the model and mode a step's session is next
+// resumed with, "" leaving the agent's own. It does nothing to a session
+// whose agent is running.
+func (s *Store) SetStepSessionOptions(ctx context.Context, id int64, model, mode string) error {
+	if err := s.q.SetStepSessionOptions(ctx, gen.SetStepSessionOptionsParams{Model: model, Mode: mode, ID: id}); err != nil {
+		return fmt.Errorf("setting the options of session %d: %w", id, err)
+	}
+	return nil
 }
 
 // HoldSession records the holder about to be started for a session that has
@@ -193,6 +267,15 @@ func (s *Store) ApplySessionUpdate(ctx context.Context, id int64, holder string,
 				mode = u.Mode
 			}
 			if _, err := q.SetAgentSessionOptions(ctx, gen.SetAgentSessionOptionsParams{Model: model, Mode: mode, ID: id}); err != nil {
+				return err
+			}
+		}
+		if u.Prompt != 0 && u.Result != nil {
+			b, err := json.Marshal(u.Result)
+			if err != nil {
+				return err
+			}
+			if err := q.SetSessionPromptResult(ctx, gen.SetSessionPromptResultParams{Result: string(b), ID: u.Prompt}); err != nil {
 				return err
 			}
 		}
@@ -414,8 +497,16 @@ func (s *Store) AnswerPermission(ctx context.Context, id int64, option, deviceID
 }
 
 func promptToDomain(r gen.SessionPrompt) task.SessionPrompt {
+	var result *task.TurnResult
+	if r.Result != "" {
+		result = &task.TurnResult{}
+		if json.Unmarshal([]byte(r.Result), result) != nil {
+			result = nil
+		}
+	}
 	return task.SessionPrompt{
-		ID: r.ID, SessionID: r.SessionID, DeviceID: r.DeviceID, RequestID: r.RequestID,
+		Result: result,
+		ID:     r.ID, SessionID: r.SessionID, DeviceID: r.DeviceID, RequestID: r.RequestID,
 		Text: r.Body, State: task.PromptState(r.State), Cancel: r.Cancel != 0,
 	}
 }

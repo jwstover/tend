@@ -1368,6 +1368,10 @@ func TestSessionStatusesPrefersLiveRun(t *testing.T) {
 	session(t, pausedTakeover, "takeover", task.SessionWorking)
 	newRun(t, pausedTakeover, workflow.RunPaused)
 
+	asking := mustAdd(t, s, "running run, step waiting for a permission")
+	session(t, asking, "asking", task.SessionBlocked)
+	newRun(t, asking, workflow.RunRunning)
+
 	ended := mustAdd(t, s, "ended run, idle session")
 	session(t, ended, "old", task.SessionIdle)
 	newRun(t, ended, workflow.RunDone)
@@ -1385,6 +1389,7 @@ func TestSessionStatusesPrefersLiveRun(t *testing.T) {
 		pending.ID:        task.SessionStarting,
 		pausedAlone.ID:    task.SessionIdle,
 		pausedTakeover.ID: task.SessionWorking,
+		asking.ID:         task.SessionBlocked,
 		ended.ID:          task.SessionIdle,
 	}
 	for id, w := range want {

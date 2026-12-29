@@ -12,7 +12,7 @@ import (
 // where it runs, before looking for claude or tmux at all.
 func TestResumeOfAHostedSessionPointsAtItsHost(t *testing.T) {
 	sess := task.Session{ExternalID: "ext-h", Host: "devhub"}
-	msg := resumeSessionCmd(sess, "/tmp/tend.db", "", "", takeoverRef{})()
+	msg := resumeSessionCmd(sess, "/tmp/tend.db", "", "")()
 	f, ok := msg.(statusMsg)
 	if !ok {
 		t.Fatalf("msg = %T, want statusMsg", msg)

@@ -22,11 +22,26 @@ import (
 // follow test, which finishes a step run from another goroutine while the
 // command polls.
 type logsFakeStore struct {
+	// transcripts are the conversations of each step run's sessions.
+	transcripts map[int64][]task.StepTranscript
+
 	runner.Store
 	mu       sync.Mutex
 	run      workflow.Run
 	stepRuns []workflow.StepRun
 	steps    map[int64]workflow.Step
+}
+
+func (s *logsFakeStore) StepRunSessions(context.Context, int64) ([]task.Session, error) {
+	return nil, nil
+}
+
+func (s *logsFakeStore) OpenPermissions(context.Context, int64) ([]task.SessionPermission, error) {
+	return nil, nil
+}
+
+func (s *logsFakeStore) StepRunTranscripts(_ context.Context, id int64) ([]task.StepTranscript, error) {
+	return s.transcripts[id], nil
 }
 
 func (s *logsFakeStore) GetRun(_ context.Context, id int64) (workflow.Run, error) {
@@ -221,6 +236,41 @@ func TestWorkflowLogsPicksStep(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A step run over ACP logs a conversation; one `claude -p` began and a
+// session went on with shows both.
+func TestWorkflowLogsReadsConversations(t *testing.T) {
+	dir := t.TempDir()
+	s := newLogsFixture(t, dir)
+	conversation := filepath.Join(dir, "tend.db.transcripts", "a.jsonl")
+	if err := os.MkdirAll(filepath.Dir(conversation), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := `{"id":"h:0","kind":"user_message","text":"fix it"}
+{"id":"h:1","kind":"agent_text","text":"on it"}
+{"id":"h:2","kind":"tool_call","tool_name":"Bash","text":"ls -a"}
+{"id":"h:2","kind":"tool_call","tool_name":"Bash","text":"ls -a"}
+{"id":"h:3","kind":"usage"}
+`
+	if err := os.WriteFile(conversation, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := "> fix it\non it\n⚙ Bash: ls -a\n"
+
+	old := s.stepRuns[2].LogPath
+	s.stepRuns[2].LogPath = conversation
+	out, err := runLogs(t, s, "7")
+	if err != nil || out != want {
+		t.Errorf("a new step = %q, %v; want %q", out, err, want)
+	}
+
+	s.stepRuns[2].LogPath = old
+	s.transcripts = map[int64][]task.StepTranscript{3: {{Path: conversation, Adopted: true}}}
+	out, err = runLogs(t, s, "7")
+	if err != nil || !strings.Contains(out, "hello") || !strings.HasSuffix(out, want) {
+		t.Errorf("an adopted step = %q, %v; want the old log, then %q", out, err, want)
 	}
 }
 

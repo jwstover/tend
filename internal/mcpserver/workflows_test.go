@@ -287,6 +287,33 @@ func TestAddWorkflowStepOptions(t *testing.T) {
 	}
 }
 
+func TestStepAgentAndItsSettings(t *testing.T) {
+	store := newFakeStore(task.Task{ID: 1, Title: "bound"})
+	seedStepRun(store)
+	st := store.steps[11]
+	st.PermissionMode = "plan"
+	store.steps[11] = st
+	cs := dial(t, store, 1)
+
+	// Claude's mode stays on the step, so the change of agent is refused
+	// until it is changed with it.
+	if msg := callToolErr(t, cs, "update_workflow_step", map[string]any{"step_id": 11, "agent": "codex"}); !strings.Contains(msg, "workspace-write") {
+		t.Errorf("agent change keeping claude's mode = %q, want codex's modes listed", msg)
+	}
+	callTool[workflowGraphOut](t, cs, "update_workflow_step", map[string]any{
+		"step_id": 11, "agent": "codex", "permission_mode": "workspace-write",
+	})
+	if got := store.steps[11]; got.Agent != "codex" || got.PermissionMode != "workspace-write" {
+		t.Errorf("step = %+v, want codex in workspace-write", got)
+	}
+	if msg := callToolErr(t, cs, "update_workflow_step", map[string]any{"step_id": 11, "advisor_model": "opus"}); !strings.Contains(msg, "advisor") {
+		t.Errorf("advisor on codex = %q, want it refused", msg)
+	}
+	if msg := callToolErr(t, cs, "update_workflow_step", map[string]any{"step_id": 11, "agent": "gemini"}); !strings.Contains(msg, `"gemini"`) {
+		t.Errorf("unknown agent = %q", msg)
+	}
+}
+
 func TestUpdateWorkflowStepChangesOnlyGivenFields(t *testing.T) {
 	store := newFakeStore(task.Task{ID: 1, Title: "bound"})
 	seedStepRun(store)
