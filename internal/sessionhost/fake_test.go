@@ -91,6 +91,9 @@ func runDaemon(ctx context.Context, dbPath string) error {
 
 		AnswerTimeout: answer,
 		StopTimeout:   time.Second,
+		Notify: func(_ context.Context, _ int64, asked string) {
+			_ = os.WriteFile(dbPath+".notified", []byte(asked), 0o600)
+		},
 	})
 	runs := runhost.New(sessions.Steps(), log)
 	return daemon.Run(ctx, sessions.Options(runs.Options(daemon.Options{
