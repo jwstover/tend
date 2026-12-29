@@ -475,7 +475,8 @@ func (a *app) applyChatSent(msg chatSentMsg) tea.Cmd {
 // chatErrorText says a refusal in the view's own terms where it can.
 func chatErrorText(err error) string {
 	var refused *wire.Error
-	if errors.As(err, &refused) && refused.Kind() == api.ErrBusy {
+	if errors.As(err, &refused) && refused.Kind() == api.ErrBusy &&
+		strings.Contains(refused.Message, task.ErrPromptBusy.Error()) {
 		return "the agent is still working — ctrl+c interrupts, or send this when it is done"
 	}
 	return err.Error()

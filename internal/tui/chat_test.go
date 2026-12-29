@@ -104,7 +104,7 @@ func TestChatShowsTheConversation(t *testing.T) {
 
 func TestChatSendsAPromptAndKeepsARefusedOne(t *testing.T) {
 	m, _, sess := chatOn(t)
-	testSessions.err = &wire.Error{Message: "busy", Data: &api.ErrorData{Kind: api.ErrBusy}}
+	testSessions.err = &wire.Error{Message: task.ErrPromptBusy.Error(), Data: &api.ErrorData{Kind: api.ErrBusy}}
 	m = typeInto(t, m, "do it")
 	m = drive(t, m, tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl}) // a second line
 	m = typeInto(t, m, "now")
@@ -115,6 +115,14 @@ func TestChatSendsAPromptAndKeepsARefusedOne(t *testing.T) {
 	}
 	if !strings.Contains(screen(m), "still working") {
 		t.Errorf("no reason shown:\n%s", screen(m))
+	}
+
+	// Any other refusal is shown as the daemon put it.
+	testSessions.err = &wire.Error{Message: "run 7 is running this step: pause the run first",
+		Data: &api.ErrorData{Kind: api.ErrBusy}}
+	m = drive(t, m, enterKey)
+	if !strings.Contains(screen(m), "pause the run first") {
+		t.Errorf("the daemon's reason is not shown:\n%s", screen(m))
 	}
 
 	testSessions.err = nil
