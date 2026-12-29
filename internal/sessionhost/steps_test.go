@@ -15,6 +15,21 @@ import (
 	"github.com/jwstover/tend/internal/workflow"
 )
 
+// released waits for every agent of a finished run's sessions to be gone.
+func (r *rig) released() {
+	r.t.Helper()
+	r.eventually("the step's sessions to end", func() bool {
+		var out api.SessionListResult
+		r.must(api.MethodSessionList, api.SessionListParams{}, &out)
+		for _, s := range out.Sessions {
+			if s.Status != api.StatusEnded {
+				return false
+			}
+		}
+		return r.holders() == 0
+	})
+}
+
 // startRun makes a workflow of one step on the fake agent "one" per prompt,
 // each done leading to the next, and starts it on the rig's task. outcomes,
 // when given, are what the first step routes instead.
@@ -160,4 +175,17 @@ func TestPausedStepIsTakenOver(t *testing.T) {
 		t.Fatalf("steps = %+v", done.Steps)
 	}
 	want(t, "prompts", r.did("prompts.txt"), "slow 400", "say by hand")
+	r.released()
+}
+
+func TestPausedStepIsRerun(t *testing.T) {
+	r := newRig(t, "")
+	run := r.startRun(nil, "slow 40")
+	r.sent("slow 40")
+	r.must(api.MethodRunPause, api.RunActionParams{RequestID: daemonclient.NewRequestID(), RunID: run}, nil)
+	r.runState(run, api.RunPaused)
+	r.must(api.MethodRunResume, api.RunResumeParams{RequestID: daemonclient.NewRequestID(), RunID: run, StartOver: true}, nil)
+	r.runState(run, api.RunDone)
+	want(t, "prompts", r.did("prompts.txt"), "slow 40", "slow 40")
+	r.released()
 }

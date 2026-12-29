@@ -709,6 +709,8 @@ func (r *Runner) startOver(ctx context.Context, run workflow.Run, tk task.Task, 
 		return workflow.StepRun{}, err
 	}
 	sr.SessionExternalID = ""
+	// What ran it before is done with.
+	r.release(ctx, sr)
 	return r.execStep(ctx, run, tk, step, sr, sr.PromptRendered, false, false)
 }
 
