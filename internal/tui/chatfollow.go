@@ -63,17 +63,31 @@ func (a *app) restartChatFollow() tea.Cmd {
 }
 
 func (a *app) follow(conv *transcript.Conversation) tea.Cmd {
-	ctx, cancel := context.WithCancel(a.ctx)
-	f := &chatFollow{
-		ctx: ctx, cancel: cancel, conv: conv,
+	f := newChatFollow(a.ctx)
+	f.conv = conv
+	a.chat.follow = f
+	return f.start(a.sessions, a.chat.id, func(context.Context) (*transcript.Conversation, error) { return conv, nil })
+}
+
+func newChatFollow(parent context.Context) *chatFollow {
+	ctx, cancel := context.WithCancel(parent)
+	return &chatFollow{
+		ctx: ctx, cancel: cancel,
 		updates: make(chan []api.TranscriptItem, 1), ended: make(chan error, 1),
 	}
-	a.chat.follow = f
-	id, sessions := a.chat.id, a.sessions
+}
+
+// start reads session id into the conversation open gives.
+func (f *chatFollow) start(sessions SessionControl, id int64,
+	open func(context.Context) (*transcript.Conversation, error)) tea.Cmd {
 	// The goroutine starts inside a Cmd, so Update does no I/O.
 	return func() tea.Msg {
+		conv, err := open(f.ctx)
+		if err != nil {
+			return chatItemsMsg{follow: f, ended: true, err: err}
+		}
 		go func() {
-			f.ended <- sessions.Follow(ctx, id, conv, func() {
+			f.ended <- sessions.Follow(f.ctx, id, conv, func() {
 				select { // drop the copy nobody has taken yet
 				case <-f.updates:
 				default:
@@ -113,6 +127,9 @@ func (f *chatFollow) next() tea.Cmd {
 }
 
 func (a *app) applyChatItems(msg chatItemsMsg) tea.Cmd {
+	if msg.follow == a.av.chat.follow && msg.follow != nil {
+		return a.applyPreviewItems(msg)
+	}
 	// A stream of a view since left, or replaced.
 	if a.mode != modeChat || msg.follow != a.chat.follow {
 		return nil

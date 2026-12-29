@@ -32,6 +32,7 @@ type Store interface {
 	// waiting on. HeldSessions is for the daemon keeper.
 	GetSession(ctx context.Context, id int64) (task.Session, error)
 	OpenPermissions(ctx context.Context, sessionID int64) ([]task.SessionPermission, error)
+	SessionTranscript(ctx context.Context, sessionID int64) (task.SessionTranscript, error)
 	HeldSessions(ctx context.Context) ([]task.Session, error)
 	AddTaskIn(ctx context.Context, projectID int64, title string) (task.Task, error)
 	AddTaskWithBodyIn(ctx context.Context, projectID int64, title, body string) (task.Task, error)
@@ -1112,6 +1113,10 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case paneTickMsg:
 		return a, a.capturePreview()
+
+	case chatPreviewMsg:
+		a.applyPreviewPerms(msg)
+		return a, nil
 
 	case panePreviewMsg:
 		a.applyPanePreview(msg)

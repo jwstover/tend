@@ -247,3 +247,22 @@ func TestAppend(t *testing.T) {
 		t.Errorf("after a loss = %q", got)
 	}
 }
+
+// A reader of only the end starts inside a line, which it skips.
+func TestConversationAtAnOffset(t *testing.T) {
+	data, err := transcript.Encode(
+		api.TranscriptItem{ID: "a", Kind: api.TranscriptUserMessage, Text: "first"},
+		api.TranscriptItem{ID: "b", Kind: api.TranscriptAgentText, Text: "second"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := transcript.NewConversationAt(10)
+	_, _ = c.Write(data[10:])
+	if items := c.Items(); len(items) != 1 || items[0].ID != "b" {
+		t.Errorf("items = %+v", items)
+	}
+	if c.Offset() != int64(len(data)) {
+		t.Errorf("offset = %d, want %d", c.Offset(), len(data))
+	}
+}

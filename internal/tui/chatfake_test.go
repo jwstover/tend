@@ -32,12 +32,14 @@ type fakeSessions struct {
 	calls []string
 	// lines is each session's transcript; the stream ends after it.
 	lines map[int64][]api.TranscriptItem
+	// from is the offset each Follow began at.
+	from []int64
 }
 
 func resetSessions(s *store.Store) {
 	testSessions.mu.Lock()
 	defer testSessions.mu.Unlock()
-	testSessions.s, testSessions.err, testSessions.calls = s, nil, nil
+	testSessions.s, testSessions.err, testSessions.calls, testSessions.from = s, nil, nil, nil
 	testSessions.lines = map[int64][]api.TranscriptItem{}
 	*testAgents = fakeAgents{}
 }
@@ -108,6 +110,7 @@ func (f *fakeSessions) Follow(_ context.Context, id int64, conv *transcript.Conv
 		}
 		all = append(append(all, b...), '\n')
 	}
+	f.from = append(f.from, conv.Offset())
 	f.mu.Unlock()
 	if from := conv.Offset(); from < int64(len(all)) {
 		_, _ = conv.Write(all[from:])
