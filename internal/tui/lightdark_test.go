@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -30,6 +31,10 @@ func TestBackgroundColorSwitchesPalette(t *testing.T) {
 	dark := m.View().Content
 	m = drive(t, m, tea.BackgroundColorMsg{Color: color.White})
 	light := m.View().Content
+	m = drive(t, m, tea.BackgroundColorMsg{}) // an unreadable reply changes nothing
+	if m.View().Content != light {
+		t.Error("a reply without a color changed the view")
+	}
 	m = drive(t, m, tea.BackgroundColorMsg{Color: color.Black})
 
 	const (
@@ -75,5 +80,30 @@ func TestLightCodeBlockIgnoresEarlierDarkRender(t *testing.T) {
 	// chroma's github theme draws keywords in black.
 	if light := render(false); !strings.Contains(light, "38;5;16mfunc") {
 		t.Errorf("light code block is not in the light theme: %q", light)
+	}
+}
+
+// The background is asked for again and again, not only at startup, and
+// the asking stops with the program.
+func TestBackgroundTickerKeepsAsking(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	asked := make(chan tea.Msg)
+	stopped := make(chan struct{})
+	go func() {
+		runBackgroundTicker(ctx, time.Millisecond, func(m tea.Msg) { asked <- m })
+		close(stopped)
+	}()
+	for range 2 {
+		if got := <-asked; got != tea.RequestBackgroundColor() {
+			t.Fatalf("sent %T, want a background color request", got)
+		}
+	}
+	cancel()
+	for {
+		select {
+		case <-asked:
+		case <-stopped:
+			return
+		}
 	}
 }

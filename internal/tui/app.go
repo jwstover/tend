@@ -181,6 +181,7 @@ func Run(ctx context.Context, s Store, watcher ChangeWatcher, dbPath string) err
 	startQuotaPoller(pollCtx, p.Send)
 	startUsagePoller(pollCtx, p.Send)
 	go runPanePreviewTicker(pollCtx, panePreviewInterval, p.Send)
+	go runBackgroundTicker(pollCtx, backgroundInterval, p.Send)
 	go runScheduleTicker(pollCtx, s, model.runs, backupTickInterval)
 	go runDaemonKeeper(pollCtx, s, model.runs, daemonKeepInterval)
 	if watcher != nil {
@@ -883,6 +884,30 @@ func (a app) Init() tea.Cmd {
 	return tea.Batch(tea.RequestBackgroundColor, a.loadTasks(a.mode), a.loadProjects(), a.drainRecapsCmd())
 }
 
+// backgroundInterval is how soon a terminal theme change shows up. A check
+// is one short escape sequence each way.
+const backgroundInterval = 2 * time.Second
+
+// runBackgroundTicker asks the terminal for its background color every
+// interval until ctx is done, so tend follows a theme switched while it is
+// open. Polled rather than subscribed to (terminal mode 2031): that mode has
+// to be turned off whenever tend exits or hands the terminal to a child, or
+// the reports land in whatever runs next, and not every terminal has it.
+// Bubble Tea writes the request from its own loop, so none goes out while a
+// child has the terminal.
+func runBackgroundTicker(ctx context.Context, interval time.Duration, send func(tea.Msg)) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			send(tea.RequestBackgroundColor())
+		}
+	}
+}
+
 // setDark redraws everything for a dark or light terminal background.
 // Styles are copied by value into the list's delegate and headings, the
 // body renderers, the viewports' content and the text inputs, so each is
@@ -915,7 +940,12 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.syncDetail(true)
 
 	case tea.BackgroundColorMsg:
-		// The terminal's answer to Init's request.
+		// The terminal's answer to Init's request or runBackgroundTicker's.
+		// IsDark calls a reply it could not parse dark; keep the colors
+		// we have instead.
+		if msg.Color == nil {
+			return a, nil
+		}
 		cmd := a.setDark(msg.IsDark())
 		return a, cmd
 
