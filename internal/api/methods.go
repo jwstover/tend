@@ -26,15 +26,17 @@ const (
 	MethodApprovalList    = "approval.list"
 	MethodApprovalAnswer  = "approval.answer"
 
-	MethodSessionList       = "session.list"
-	MethodSessionGet        = "session.get"
-	MethodSessionStart      = "session.start"
-	MethodSessionPrompt     = "session.prompt"
-	MethodSessionInterrupt  = "session.interrupt"
-	MethodSessionStop       = "session.stop"
-	MethodSessionResume     = "session.resume"
-	MethodSessionSetOptions = "session.set_options"
-	MethodSessionTranscript = "session.transcript"
+	MethodSessionList      = "session.list"
+	MethodSessionGet       = "session.get"
+	MethodSessionStart     = "session.start"
+	MethodSessionPrompt    = "session.prompt"
+	MethodSessionInterrupt = "session.interrupt"
+	MethodSessionStop      = "session.stop"
+	// MethodSessionStopBackground stops the commands an agent left running.
+	MethodSessionStopBackground = "session.stop_background"
+	MethodSessionResume         = "session.resume"
+	MethodSessionSetOptions     = "session.set_options"
+	MethodSessionTranscript     = "session.transcript"
 )
 
 // Empty is the parameters or result of a method that has none.
@@ -240,7 +242,7 @@ type SessionStartParams struct {
 }
 
 // SessionActionParams names the session that session.interrupt,
-// session.stop or session.resume acts on.
+// session.stop, session.stop_background or session.resume acts on.
 type SessionActionParams struct {
 	RequestID RequestID `json:"request_id"`
 	SessionID SessionID `json:"session_id"`
@@ -320,6 +322,7 @@ func Methods() []Method {
 		method[SessionPromptParams, SessionResult](MethodSessionPrompt, AccessOpen, "Send a prompt."),
 		method[SessionActionParams, SessionResult](MethodSessionInterrupt, AccessOpen, "Interrupt the turn under way."),
 		method[SessionActionParams, SessionResult](MethodSessionStop, AccessOpen, "End a session."),
+		method[SessionActionParams, SessionResult](MethodSessionStopBackground, AccessOpen, "Stop what the agent left running."),
 		method[SessionActionParams, SessionResult](MethodSessionResume, AccessOpen, "Start an ended session again."),
 		method[SessionSetOptionsParams, SessionResult](MethodSessionSetOptions, AccessOpen, "Change the model or mode."),
 		method[SessionTranscriptParams, StreamResult](MethodSessionTranscript, AccessOpen, "Stream a session's transcript."),

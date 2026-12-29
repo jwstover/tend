@@ -54,13 +54,22 @@ func needsDaemon(run workflow.Run) bool {
 // runs for it to drive.
 const daemonKeepInterval = 5 * time.Second
 
-// runDaemonKeeper starts a daemon again when live runs have none, until ctx
-// ends. With nothing to drive it does not touch the daemon at all.
+// runDaemonKeeper starts a daemon again when live runs or sessions have
+// none, until ctx ends. With nothing to drive it does not touch the daemon
+// at all.
 func runDaemonKeeper(ctx context.Context, s Store, runs RunControl, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		if active, err := s.ListActiveRuns(ctx); err == nil && slices.ContainsFunc(active, needsDaemon) {
+		active, err := s.ListActiveRuns(ctx)
+		needed := err == nil && slices.ContainsFunc(active, needsDaemon)
+		if !needed {
+			// An agent in a holder carries on without the daemon, but
+			// nothing is delivered to it until there is one.
+			held, err := s.HeldSessions(ctx)
+			needed = err == nil && len(held) > 0
+		}
+		if needed {
 			_ = runs.Ping(ctx)
 		}
 		select {

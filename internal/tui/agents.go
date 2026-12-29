@@ -60,6 +60,7 @@ type agentsView struct {
 	follow      bool
 	raw         bool
 	pane        agentPane
+	chat        chatPreview
 	hidePreview bool
 	detail      agentDetail
 	vp          viewport.Model
@@ -527,6 +528,9 @@ func (a *app) togglePreview() tea.Cmd {
 	a.av.hidePreview = !a.av.hidePreview
 	a.av.follow = true
 	text := "pane preview"
+	if row, ok := a.selectedAgent(); ok && row.sess.Agent != "" {
+		text = "conversation"
+	}
 	if a.av.hidePreview {
 		text = "task detail"
 		a.av.vp.GotoTop()
@@ -713,6 +717,9 @@ func (a app) agentListLines(width int) []string {
 		}
 		mark, markStyle := sessionStatusCell(s, r.sess.Status)
 		right := relTime(r.sess.LastActiveAt, now)
+		if r.sess.Agent != "" {
+			right = sessionKind(r.sess.Session) + " · " + right
+		}
 		if r.headless() {
 			right = "headless · " + right
 		}
@@ -800,7 +807,11 @@ func (a app) agentPaneHeading(width int) []string {
 		if a.av.follow {
 			mode += " · following"
 		}
-		heading := "  " + s.SubHeader.Render("PANE")
+		name := "PANE"
+		if row.sess.Agent != "" {
+			name = "CHAT"
+		}
+		heading := "  " + s.SubHeader.Render(name)
 		gap := max(width-lipgloss.Width(heading)-lipgloss.Width(mode)-2, 1)
 		lines = append(lines, heading+strings.Repeat(" ", gap)+s.Faint.Render(mode))
 	}
@@ -852,6 +863,12 @@ func (a *app) renderAgentPane() {
 		wasBottom := a.av.vp.AtBottom()
 		a.av.vp.SetContent(strings.Join(out, "\n"))
 		if a.av.follow || wasBottom {
+			a.av.vp.GotoBottom()
+		}
+		return
+	case a.previewActive() && row.sess.Agent != "":
+		a.av.vp.SetContent(strings.Join(a.chatPreviewLines(row, detailW), "\n"))
+		if a.av.follow {
 			a.av.vp.GotoBottom()
 		}
 		return

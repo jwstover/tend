@@ -38,6 +38,22 @@ type Agent interface {
 	SignIn() string
 }
 
+// SkipsApprovals reports whether a session in mode acts without anyone or
+// anything checking first: Claude's bypass and Codex's full access. A mode
+// in which something still reviews each action (Claude's auto, Codex's auto
+// review) or edits alone go unasked is not one.
+func SkipsApprovals(mode string) bool {
+	switch mode {
+	case "bypassPermissions", "agent-full-access":
+		return true
+	}
+	return false
+}
+
+// CustomMode reports whether mode is one the user set up themselves, a
+// Codex permission profile: what it lets through without asking is not said.
+func CustomMode(mode string) bool { return strings.HasPrefix(mode, "permission-profile:") }
+
 // Command is an agent's process. Env is its whole environment and is never
 // written to disk.
 type Command struct {

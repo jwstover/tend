@@ -125,3 +125,15 @@ func TestCodexConfigKeepsTheUsers(t *testing.T) {
 		t.Error("a broken CODEX_CONFIG was accepted")
 	}
 }
+
+func TestSkipsApprovals(t *testing.T) {
+	for mode, want := range map[string]bool{
+		"bypassPermissions": true, "agent-full-access": true,
+		"default": false, "acceptEdits": false, "plan": false, "auto": false,
+		"read-only": false, "workspace-write": false, "agent": false,
+	} {
+		if got := SkipsApprovals(mode); got != want {
+			t.Errorf("SkipsApprovals(%q) = %v", mode, got)
+		}
+	}
+}

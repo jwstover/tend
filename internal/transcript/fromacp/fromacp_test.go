@@ -336,3 +336,29 @@ func TestPartialText(t *testing.T) {
 		t.Error("a partial is left after the message was saved")
 	}
 }
+
+// What an agent says of its own accord is saved when it stops: no turn ends
+// to say so.
+func TestAutonomousTextIsSaved(t *testing.T) {
+	task := func(kind, state string) string {
+		if state == "" {
+			return line(`{"sessionUpdate":"async_task_spawned","asyncTaskId":"a","taskType":"` + kind + `"}`)
+		}
+		return line(`{"sessionUpdate":"async_task_state_update","asyncTaskId":"a","state":"` + state + `"}`)
+	}
+	for _, tc := range []struct {
+		kind  string
+		saved bool
+	}{{"turn", true}, {"shell", false}} {
+		var log strings.Builder
+		for _, l := range []string{task(tc.kind, ""), chunk("agent_message_chunk", "", "on my own"), task(tc.kind, "completed")} {
+			log.WriteString(l)
+		}
+		saved := slices.ContainsFunc(translate(records(t, []byte(log.String()))), func(i api.TranscriptItem) bool {
+			return i.Kind == api.TranscriptAgentText
+		})
+		if saved != tc.saved {
+			t.Errorf("after a %s task, saved = %v", tc.kind, saved)
+		}
+	}
+}

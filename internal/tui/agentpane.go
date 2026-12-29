@@ -14,9 +14,11 @@ import (
 
 // The agents view's pane preview: for a live interactive session, the
 // right pane shows what its tmux pane shows right now (capture-pane -e),
-// refreshed every panePreviewInterval while the view is up. `v` flips the
-// pane back to the session's task detail; a session with no pane to
-// capture (ended, or its tmux session gone) shows the task detail anyway.
+// refreshed every panePreviewInterval while the view is up. A chat session
+// has no pane, so it shows the end of its conversation instead
+// (chatpreview.go). `v` flips the pane back to the session's task detail; a
+// session with neither (ended, or its tmux session gone) shows the task
+// detail anyway.
 //
 // The preview is read-only and cropped, never resized: the tmux window is
 // the size of the client that last attached, and resizing it to fit the
@@ -80,7 +82,7 @@ func runPanePreviewTicker(ctx context.Context, interval time.Duration, send func
 }
 
 // previewable reports whether the row is an interactive session that may
-// still have a pane: ended sessions and workflow steps have none.
+// still have a pane or a live conversation: ended sessions and workflow steps have none.
 func (r agentRow) previewable() bool {
 	return !r.headless() && r.sess.Status != task.SessionEnded
 }
@@ -92,6 +94,11 @@ func (a app) previewing() (agentRow, bool) {
 	row, ok := a.selectedAgent()
 	if !ok || a.av.hidePreview || !row.previewable() {
 		return row, false
+	}
+	if row.sess.Agent != "" {
+		// A conversation that cannot be read leaves the task.
+		c := a.av.chat
+		return row, c.id != row.sess.ID || !c.failed || len(c.items) > 0
 	}
 	p := a.av.pane
 	if p.sessionID == row.sess.ID && p.captured && p.text == "" {
@@ -108,27 +115,33 @@ func (a app) previewActive() bool {
 
 // previewToggleHint names what `v` switches an interactive session's pane to.
 func (a app) previewToggleHint() string {
-	if a.av.hidePreview {
-		return "pane preview"
+	if !a.av.hidePreview {
+		return "task detail"
 	}
-	return "task detail"
+	if row, ok := a.selectedAgent(); ok && row.sess.Agent != "" {
+		return "conversation"
+	}
+	return "pane preview"
 }
 
 // capturePreview re-captures the selected session's pane when the view
-// is previewing one and no capture is already in flight.
+// is previewing one and no capture is already in flight. It also keeps a
+// chat session's conversation followed, and stops following one that is no
+// longer shown, so it runs on every tick whatever the view.
 func (a *app) capturePreview() tea.Cmd {
+	chat := a.syncChatPreview()
 	if a.mode != modeAgents {
-		return nil
+		return chat
 	}
 	row, ok := a.selectedAgent()
-	if !ok || a.av.hidePreview || !row.previewable() {
-		return nil
+	if !ok || a.av.hidePreview || !row.previewable() || row.sess.Agent != "" {
+		return chat
 	}
 	if a.av.pane.sessionID != row.sess.ID {
 		a.av.pane = agentPane{sessionID: row.sess.ID}
 	}
 	if a.av.pane.loading {
-		return nil
+		return chat
 	}
 	a.av.pane.loading = true
 	sess := row.sess.Session

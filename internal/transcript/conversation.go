@@ -34,6 +34,15 @@ func NewConversation() *Conversation {
 	return &Conversation{items: map[string]api.TranscriptItem{}, live: map[string]api.TranscriptItem{}}
 }
 
+// NewConversationAt folds a stream that starts offset bytes into the file,
+// for a reader that only wants the end. The line offset falls inside cannot
+// be read and is skipped, so what began before it is missing.
+func NewConversationAt(offset int64) *Conversation {
+	c := NewConversation()
+	c.offset = offset
+	return c
+}
+
 // Write folds in the next bytes of the stream. It never fails.
 func (c *Conversation) Write(p []byte) (int, error) {
 	n := len(p)

@@ -161,7 +161,7 @@ func renderDetail(t task.Task, children, blockers, blocking []task.Task, log []t
 			b.WriteString("  " + styles.Muted.Render(fmt.Sprintf("[%d] ", i+1)) +
 				markStyle.Render(mark) + " " +
 				styles.Link.Render(sess.Label) + "  " +
-				styles.DetailFaint.Render(relTime(sess.LastActiveAt, now)) + "\n")
+				styles.DetailFaint.Render(sessionKind(sess)+" · "+relTime(sess.LastActiveAt, now)) + "\n")
 		}
 		b.WriteString("  " + styles.Muted.Render("press ") + styles.FooterKey.Render("r") +
 			styles.Muted.Render(" to resume or launch another") + "\n")

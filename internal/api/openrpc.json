@@ -723,6 +723,34 @@
       }
     },
     {
+      "name": "session.stop_background",
+      "summary": "Stop what the agent left running.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
       "name": "session.resume",
       "summary": "Start an ended session again.",
       "x-access": "open",

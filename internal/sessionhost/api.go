@@ -42,6 +42,7 @@ func (h *Host) Options(o daemon.Options) daemon.Options {
 	actions[api.MethodSessionInterrupt] = h.onSession(func(ctx context.Context, s txStore, id int64) error {
 		return s.InterruptSession(ctx, id)
 	})
+	actions[api.MethodSessionStopBackground] = daemon.Action{Do: h.stopBackground, Check: again}
 	actions[api.MethodSessionStop] = h.onSession(func(ctx context.Context, s txStore, id int64) error {
 		return s.EndSession(ctx, id)
 	})
@@ -461,6 +462,30 @@ func (h *Host) setOptions(ctx context.Context, req daemon.Request) (any, error) 
 	}
 	if err != nil {
 		return nil, err
+	}
+	return result(ctx, h.store, sess.ID)
+}
+
+// stopBackground asks the running agent to stop what it has left running.
+// It does not wait: the transcript says what stopped. It takes no session
+// lock, so that it cannot be held up behind a resume.
+func (h *Host) stopBackground(ctx context.Context, req daemon.Request) (any, error) {
+	p, err := decode[api.SessionActionParams](req.Params)
+	if err != nil {
+		return nil, err
+	}
+	sess, err := ours(ctx, h.store, p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	// With no agent there is nothing running, and none is started to ask.
+	if d := h.driverOf(sess.Holder); sess.Holder != "" && d != nil {
+		select {
+		case d.stops <- requestKey("b-", string(req.DeviceID), string(req.ID)):
+		case <-d.gone:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	return result(ctx, h.store, sess.ID)
 }

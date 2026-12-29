@@ -215,7 +215,7 @@ func (h *Host) drive(hd *holder.Holder, s setup) *driver {
 	}
 	d := &driver{
 		h: h, holder: hd, setup: s, log: &logger{h.log, hd.RequestID()},
-		kick: make(chan struct{}, 1), changes: make(chan *options),
+		kick: make(chan struct{}, 1), changes: make(chan *options), stops: make(chan string, 8),
 		ready: make(chan struct{}), gone: make(chan struct{}),
 		conv: newConversation(), inflight: map[string]bool{},
 	}
