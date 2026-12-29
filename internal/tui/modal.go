@@ -45,15 +45,20 @@ type modal struct {
 	submitSingle key.Binding
 }
 
+// modalInputStyles are the textarea's stock styles minus the focused
+// cursor-line background, which fights the modal border colors and makes
+// the text hard to read.
+func modalInputStyles(isDark bool) textarea.Styles {
+	st := textarea.DefaultStyles(isDark)
+	st.Focused.CursorLine = lipgloss.NewStyle()
+	return st
+}
+
 func newModal() modal {
 	ta := textarea.New()
 	ta.ShowLineNumbers = false
 	ta.Prompt = ""
-	st := textarea.DefaultStyles(true)
-	// The default focused cursor-line background fights the modal border
-	// colors and makes the text hard to read.
-	st.Focused.CursorLine = lipgloss.NewStyle()
-	ta.SetStyles(st)
+	ta.SetStyles(modalInputStyles(true))
 	return modal{
 		area: ta,
 		// alt+enter covers terminals without kitty-protocol support,

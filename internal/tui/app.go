@@ -556,6 +556,7 @@ type app struct {
 
 	keys   keyMap
 	styles Styles
+	isDark bool // terminal background styles was built for; see setDark
 
 	mode viewMode
 	list list.Model
@@ -853,6 +854,7 @@ func newApp(ctx context.Context, s Store, dbPath string) app {
 		runs:            openRuns(dbPath),
 		keys:            defaultKeyMap(),
 		styles:          styles,
+		isDark:          true,
 		mode:            modeList,
 		focus:           paneTasks,
 		showProjects:    true,
@@ -878,7 +880,31 @@ func (a app) Init() tea.Cmd {
 	// Startup is the one moment guaranteed to happen after a host
 	// reboot, which is exactly when a session backgrounded before the
 	// reboot is owed a recap nobody has settled (see drainRecapsCmd).
-	return tea.Batch(a.loadTasks(a.mode), a.loadProjects(), a.drainRecapsCmd())
+	return tea.Batch(tea.RequestBackgroundColor, a.loadTasks(a.mode), a.loadProjects(), a.drainRecapsCmd())
+}
+
+// setDark redraws everything for a dark or light terminal background.
+// Styles are copied by value into the list's delegate and headings, the
+// body renderers, the viewports' content and the text inputs, so each is
+// rebuilt here.
+func (a *app) setDark(isDark bool) tea.Cmd {
+	if isDark == a.isDark {
+		return nil
+	}
+	a.isDark = isDark
+	a.styles = newStyles(isDark)
+
+	in := textinput.DefaultStyles(isDark)
+	in.Cursor.Blink = a.prompt.Styles().Cursor.Blink
+	a.prompt.SetStyles(in)
+	in.Cursor.Blink = a.stv.input.Styles().Cursor.Blink
+	a.stv.input.SetStyles(in)
+	area := modalInputStyles(isDark)
+	area.Cursor.Blink = a.modal.area.Styles().Cursor.Blink
+	a.modal.area.SetStyles(area)
+
+	a.resize()
+	return tea.Batch(a.rebuildList(), a.syncDetail(true))
 }
 
 func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -887,6 +913,11 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.width, a.height = msg.Width, msg.Height
 		a.resize()
 		return a, a.syncDetail(true)
+
+	case tea.BackgroundColorMsg:
+		// The terminal's answer to Init's request.
+		cmd := a.setDark(msg.IsDark())
+		return a, cmd
 
 	case tea.KeyPressMsg:
 		// A key that closes a prompt, filter or modal is also the moment a
@@ -2505,7 +2536,7 @@ func (a *app) resize() {
 		if detailW <= 0 && a.focus == paneDetail {
 			a.focus = paneTasks
 		}
-		a.av.renderer, _ = newBodyRenderer(detailW - 2)
+		a.av.renderer, _ = newBodyRenderer(detailW-2, a.isDark)
 		a.renderAgentPane()
 	}
 	_, listWidth, detailWidth, _ := a.paneWidths()
@@ -2513,7 +2544,7 @@ func (a *app) resize() {
 		a.detail.SetWidth(max(detailWidth, 10))
 		a.detail.SetHeight(max(a.bodyHeight-1, 1)) // under the tab bar
 		a.dp.SetSize(max(detailWidth, 10), max(a.bodyHeight-1, 1))
-		a.renderer, _ = newBodyRenderer(detailWidth - 2)
+		a.renderer, _ = newBodyRenderer(detailWidth-2, a.isDark)
 	}
 	a.list.SetSize(listWidth, a.bodyHeight)
 	a.modal.SetSize(a.width, a.height)

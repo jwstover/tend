@@ -19,7 +19,7 @@ var (
 	tokFg     = token{"#C9D1D9", "#1B2026"}
 	tokFgDim  = token{"#8B949E", "#5A6573"}
 	tokMuted  = token{"#6E7681", "#767676"}
-	tokFaint  = token{"#4A525C", "#9AA0A6"} // light value interpolated; spec omits it
+	tokFaint  = token{"#4A525C", "#878D94"} // light value interpolated; spec omits it
 	tokBorder = token{"#30363D", "#C5CAD1"}
 	tokRule   = token{"#21262D", "#DADADA"}
 
@@ -312,9 +312,9 @@ type Styles struct {
 	ModalTitle  lipgloss.Style
 }
 
-// DefaultStyles resolves the palette for a dark background.
-// TODO(owner): wire tea.RequestBackgroundColor / tea.BackgroundColorMsg
-// and rebuild with newStyles(msg.IsDark()).
+// DefaultStyles resolves the palette for a dark background: what the TUI
+// draws with until the terminal says otherwise (see app.setDark), and what
+// it keeps on a terminal that never answers.
 func DefaultStyles() Styles {
 	return newStyles(true)
 }

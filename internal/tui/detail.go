@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
+	glamouransi "charm.land/glamour/v2/ansi"
 	glamourstyles "charm.land/glamour/v2/styles"
 	"github.com/charmbracelet/x/ansi"
 
@@ -19,15 +20,35 @@ import (
 )
 
 // newBodyRenderer builds a glamour renderer wrapped to the detail pane
-// width. Glamour rendering is pure, so calling it inside Update is safe.
-func newBodyRenderer(width int) (*glamour.TermRenderer, error) {
+// width, in colors for a dark or light terminal background. Glamour rendering
+// is pure, so calling it inside Update is safe.
+func newBodyRenderer(width int, isDark bool) (*glamour.TermRenderer, error) {
 	if width < 10 {
 		width = 10
 	}
 	return glamour.NewTermRenderer(
-		glamour.WithStandardStyle(glamourstyles.DarkStyle),
+		glamour.WithStyles(bodyStyle(isDark)),
 		glamour.WithWordWrap(width),
 	)
+}
+
+// bodyStyle is glamour's stock style for the background, with two changes
+// on light:
+//   - Inline code is a darker red: the stock coral on light gray is too
+//     faint to read.
+//   - Code blocks use a named chroma theme. Glamour registers a style's own
+//     Chroma colors once per process, so whichever background rendered a
+//     code block first would color every later one.
+func bodyStyle(isDark bool) glamouransi.StyleConfig {
+	if isDark {
+		return glamourstyles.DarkStyleConfig
+	}
+	st := glamourstyles.LightStyleConfig
+	code := "#B91C1C"
+	st.Code.Color = &code
+	st.CodeBlock.Chroma = nil
+	st.CodeBlock.Theme = "github"
+	return st
 }
 
 // renderDetail builds the full detail pane content: a compact metadata
