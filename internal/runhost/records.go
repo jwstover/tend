@@ -58,7 +58,7 @@ func stepRecord(ctx context.Context, s recordStore, sr workflow.StepRun) (api.St
 	}
 	return api.StepRun{
 		ID: api.StepRunID(idText(sr.ID)), RunID: api.RunID(idText(sr.RunID)), StepID: api.StepID(idText(sr.StepID)),
-		StepName: st.Name, StepKind: api.StepKind(st.Kind), Iteration: sr.Iteration,
+		StepName: st.Name, StepKind: api.StepKind(st.Kind), Iteration: sr.Iteration, Agent: sr.Agent,
 		AgentSessionID: sr.SessionExternalID, PromptRendered: sr.PromptRendered, SystemPrompt: sr.SystemPrompt,
 		Model: sr.Model, PermissionMode: sr.PermissionMode, AdvisorModel: sr.AdvisorModel,
 		Input: sr.Input, Feedback: sr.Feedback, Outcome: sr.Outcome, Deliverable: sr.Deliverable,

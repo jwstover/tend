@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/jwstover/tend/internal/acpagent"
 	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/runner"
 	"github.com/jwstover/tend/internal/task"
@@ -32,6 +33,9 @@ type WorkflowStore interface {
 	ListWorkflows(ctx context.Context) ([]workflow.Workflow, error)
 	WorkflowByName(ctx context.Context, name string) (workflow.Workflow, error)
 	ListEdges(ctx context.Context, workflowID int64) ([]workflow.Edge, error)
+	StepRunSessions(ctx context.Context, stepRunID int64) ([]task.Session, error)
+	OpenPermissions(ctx context.Context, sessionID int64) ([]task.SessionPermission, error)
+	StepRunTranscripts(ctx context.Context, stepRunID int64) ([]task.StepTranscript, error)
 	CreateRun(ctx context.Context, workflowID, taskID int64, cwd string) (workflow.Run, error)
 	ListActiveRuns(ctx context.Context) ([]workflow.Run, error)
 	ListSessionsForTask(ctx context.Context, taskID int64) ([]task.Session, error)
@@ -47,7 +51,15 @@ type openWorkflowStore func(ctx context.Context) (WorkflowStore, error)
 // The process edges of `tend workflow` behind seams, so the tests need not
 // depend on whether the host has claude, or reach for the real tmux server.
 var (
-	checkClaude = agent.CheckInstalled
+	// checkAgent says why a step's agent cannot be run here, if it cannot.
+	checkAgent = func(ctx context.Context, name string) error {
+		a, ok := acpagent.All(acpagent.Machine{})[name]
+		if !ok {
+			return fmt.Errorf("unknown agent %q", name)
+		}
+		_, err := a.Command(ctx)
+		return err
+	}
 	// runnerAlive asks tmux whether the session of a runner started before
 	// the daemon still exists. known is false when there is no way to ask
 	// (no tmux, no config), so the caller says nothing rather than
@@ -216,7 +228,7 @@ func resolveWorkflow(ctx context.Context, s WorkflowStore, name string) (workflo
 // checkRunnable is the TUI's pre-flight before a run is written: at least
 // one step, every prompt renders (the runner would fail the run on the
 // same error, but here a typo reads as an authoring problem rather than a
-// failed run), and claude present.
+// failed run), and the agents its steps run on can be run.
 func checkRunnable(ctx context.Context, s WorkflowStore, wf workflow.Workflow) error {
 	steps, err := s.ListSteps(ctx, wf.ID)
 	if err != nil {
@@ -225,6 +237,7 @@ func checkRunnable(ctx context.Context, s WorkflowStore, wf workflow.Workflow) e
 	if len(steps) == 0 {
 		return fmt.Errorf("%s has no steps — add one in the TUI with W", wf.Name)
 	}
+	checked := map[string]bool{}
 	for _, st := range steps {
 		if st.Kind == workflow.StepGate && st.PromptMD == "" {
 			continue
@@ -232,8 +245,16 @@ func checkRunnable(ctx context.Context, s WorkflowStore, wf workflow.Workflow) e
 		if err := workflow.ValidatePrompt(st.PromptMD); err != nil {
 			return fmt.Errorf("%s / %s: %w", wf.Name, st.Name, err)
 		}
+		name := workflow.AgentOrDefault(st.Agent)
+		if st.Kind == workflow.StepGate || checked[name] {
+			continue
+		}
+		checked[name] = true
+		if err := checkAgent(ctx, name); err != nil {
+			return fmt.Errorf("%s / %s: %w", wf.Name, st.Name, err)
+		}
 	}
-	return checkClaude()
+	return nil
 }
 
 // runCwd resolves where the run's sessions start: the --cwd flag, made
@@ -378,6 +399,9 @@ func showRun(ctx context.Context, out io.Writer, s WorkflowStore, runID int64) e
 	if err := w.Flush(); err != nil {
 		return err
 	}
+	if err := showPermissions(ctx, out, s, run); err != nil {
+		return err
+	}
 	if waiting != nil {
 		edges, err := s.OutgoingEdges(ctx, waiting.StepID)
 		if err != nil {
@@ -390,6 +414,28 @@ func showRun(ctx context.Context, out io.Writer, s WorkflowStore, runID int64) e
 		fmt.Fprintf(out, "\nwaiting for review: %s\n", gateHint(run.ID, outcomes))
 		if waiting.Input != "" {
 			fmt.Fprintf(out, "input under review:\n%s\n", indent(waiting.Input, "  "))
+		}
+	}
+	return nil
+}
+
+// showPermissions says what the current step is asking permission for. It
+// is answered in the step's conversation, which the TUI shows.
+func showPermissions(ctx context.Context, out io.Writer, s WorkflowStore, run workflow.Run) error {
+	if run.State.Terminal() || run.CurrentStepRunID == nil {
+		return nil
+	}
+	sessions, err := s.StepRunSessions(ctx, *run.CurrentStepRunID)
+	if err != nil {
+		return err
+	}
+	for _, sess := range sessions {
+		open, err := s.OpenPermissions(ctx, sess.ID)
+		if err != nil {
+			return err
+		}
+		for _, p := range open {
+			fmt.Fprintf(out, "\nwaiting for permission: %s\nanswer it in the TUI (the run view's step, on task #%d)\n", p.Title, run.TaskID)
 		}
 	}
 	return nil

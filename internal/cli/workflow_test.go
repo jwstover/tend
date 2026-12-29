@@ -21,6 +21,9 @@ import (
 // final (SetRunState refuses it), a finished step run cannot be finished
 // again, and a workflow name resolves case-insensitively.
 type fakeWorkflowStore struct {
+	// transcripts are the conversations of each step run's sessions.
+	transcripts map[int64][]task.StepTranscript
+
 	workflows []workflow.Workflow
 	steps     []workflow.Step
 	edges     []workflow.Edge
@@ -379,16 +382,28 @@ func (f *fakeWorkflowStore) Close() error {
 	return nil
 }
 
+func (f *fakeWorkflowStore) StepRunTranscripts(_ context.Context, id int64) ([]task.StepTranscript, error) {
+	return f.transcripts[id], nil
+}
+
+func (f *fakeWorkflowStore) StepRunSessions(context.Context, int64) ([]task.Session, error) {
+	return nil, nil
+}
+
+func (f *fakeWorkflowStore) OpenPermissions(context.Context, int64) ([]task.SessionPermission, error) {
+	return nil, nil
+}
+
 var _ WorkflowStore = (*fakeWorkflowStore)(nil)
 
-// stubProcessControl points the claude/tmux seams and the daemon at fakes
+// stubProcessControl points the agent/tmux seams and the daemon at fakes
 // for one test: claude present, a daemon that writes to s, and a
 // runner-alive answer the test picks. Restored when the test ends.
 func stubProcessControl(t *testing.T, s any, alive, known bool) *fakeRuns {
 	t.Helper()
-	oldClaude, oldAlive := checkClaude, runnerAlive
-	t.Cleanup(func() { checkClaude, runnerAlive = oldClaude, oldAlive })
-	checkClaude = func() error { return nil }
+	oldAgent, oldAlive := checkAgent, runnerAlive
+	t.Cleanup(func() { checkAgent, runnerAlive = oldAgent, oldAlive })
+	checkAgent = func(context.Context, string) error { return nil }
 	runnerAlive = func(int64) (bool, bool) { return alive, known }
 	return stubDaemon(t, s)
 }
@@ -532,7 +547,7 @@ func TestWorkflowStartRefusesUnrunnable(t *testing.T) {
 		}, "plan"},
 		{"no claude", func(s *fakeWorkflowStore) {
 			s.addWorkflow("empty", "plan")
-			checkClaude = func() error { return errors.New("claude: not found on $PATH") }
+			checkAgent = func(context.Context, string) error { return errors.New("claude: not found on $PATH") }
 		}, "claude"},
 	}
 	for _, tc := range cases {

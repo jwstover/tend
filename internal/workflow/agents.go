@@ -1,6 +1,9 @@
 package workflow
 
-import "slices"
+import (
+	"slices"
+	"strconv"
+)
 
 // The agents a step can run on: the names internal/acpagent knows them by.
 // workflow does no I/O, so whether one is installed is for the caller to
@@ -60,14 +63,14 @@ func SettingProblems(st Step) []string {
 	}
 	agent := AgentOrDefault(st.Agent)
 	if !slices.Contains(Agents(), agent) {
-		return []string{"unknown agent " + agent}
+		return []string{"unknown agent " + strconv.Quote(agent)}
 	}
 	var out []string
 	if !SupportsModel(agent, st.Model) {
-		out = append(out, agent+" has no model "+st.Model)
+		out = append(out, agent+" has no model "+strconv.Quote(st.Model))
 	}
 	if !SupportsMode(agent, st.PermissionMode) {
-		out = append(out, agent+" has no permission mode "+st.PermissionMode)
+		out = append(out, agent+" has no permission mode "+strconv.Quote(st.PermissionMode))
 	}
 	if st.AdvisorModel != "" && !SupportsAdvisor(agent) {
 		out = append(out, agent+" has no advisor model")

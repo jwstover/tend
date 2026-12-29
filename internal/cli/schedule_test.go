@@ -22,9 +22,9 @@ type scheduleHarness struct {
 
 func newScheduleHarness(t *testing.T) *scheduleHarness {
 	t.Helper()
-	oldClaude := checkClaude
-	checkClaude = func() error { return nil }
-	t.Cleanup(func() { checkClaude = oldClaude })
+	oldAgent := checkAgent
+	checkAgent = func(context.Context, string) error { return nil }
+	t.Cleanup(func() { checkAgent = oldAgent })
 
 	ctx := context.Background()
 	s, err := store.Open(ctx, t.TempDir()+"/tend.db")
