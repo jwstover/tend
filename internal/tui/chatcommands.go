@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/jwstover/tend/internal/acpagent"
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/task"
 )
@@ -213,9 +214,24 @@ func (a app) handleChatChoiceKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		option := a.choice.option
 		a.choice = chatChoice{}
+		if option == optionMode && v.Value != a.chat.sess.Mode && acpagent.SkipsApprovals(v.Value) {
+			a.armMode(v)
+			return a, nil
+		}
 		return a, a.setOption(option, v)
 	}
 	return a, nil
+}
+
+// armMode asks before switching to a mode in which nothing is asked: it is
+// one digit away in the picker, and what the agent then does is not undone.
+func (a *app) armMode(v configValue) {
+	a.confirm = &confirmation{
+		title: "turn approvals off? " + a.valueName(optionMode, v.Value),
+		desc:  "switch: the agent will then act without asking you",
+		run:   func(a app) tea.Cmd { return a.setOption(optionMode, v) },
+	}
+	a.resize()
 }
 
 // setOption changes the session's model or mode, resuming an ended one.

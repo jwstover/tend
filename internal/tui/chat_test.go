@@ -556,3 +556,31 @@ func TestChatChangesModeAndModel(t *testing.T) {
 		t.Errorf("calls = %q, want %q", got, want)
 	}
 }
+
+func TestChatAsksBeforeTurningApprovalsOff(t *testing.T) {
+	for _, mode := range []string{"bypassPermissions", "agent-full-access"} {
+		t.Run(mode, func(t *testing.T) {
+			m, _, _ := chatOn(t, api.TranscriptItem{ID: "h:0", Kind: api.TranscriptOther, Data: []byte(
+				`{"id":"new","result":{"configOptions":[{"id":"mode","options":[{"value":"read-only","name":"Read-only"},` +
+					`{"value":` + strconv.Quote(mode) + `,"name":"No asking"},{"value":"agent","name":"Auto review"}]}]}}`)})
+			pick := func(m tea.Model, n rune) tea.Model {
+				m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+				return drive(t, m, keyPress(n))
+			}
+			m = pick(m, '2')
+			if got := screen(m); !strings.Contains(got, "turn approvals off? No asking") {
+				t.Fatalf("no confirmation:\n%s", got)
+			}
+			m = drive(t, m, escKey)
+			if calls := testSessions.made(); len(calls) != 0 || m.(app).confirm != nil || !m.(app).chat.composing {
+				t.Fatalf("after esc: calls %q", calls)
+			}
+			m = drive(t, pick(m, '2'), keyPress('y'))
+			m = pick(m, '3')
+			want := []string{"set model= mode=" + mode, "set model= mode=agent"}
+			if got := testSessions.made(); !slices.Equal(got, want) || m.(app).confirm != nil {
+				t.Errorf("calls = %q, want %q", got, want)
+			}
+		})
+	}
+}
