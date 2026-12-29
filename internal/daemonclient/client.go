@@ -205,7 +205,9 @@ func (c *Client) connectLocked(ctx context.Context) (*link, error) {
 func (c *Client) connect(ctx context.Context) (*link, error) {
 	// More than one restart happens only while an older program keeps
 	// starting its own daemon first.
-	for restarts := 0; ; restarts++ {
+	// drops counts the hellos cut off in a row by a daemon on its way out,
+	// which must not use up the restarts.
+	for restarts, drops := 0, 0; ; {
 		nc, err := wire.Dial(c.paths)
 		if err != nil {
 			if !wire.NoDaemon(err) {
@@ -228,12 +230,14 @@ func (c *Client) connect(ctx context.Context) (*link, error) {
 			daemonVersion, daemonAPIs = l.hello.DaemonVersion, []int{l.hello.APIVersion}
 		case errors.As(err, &refused) && refused.Kind() == api.ErrUnsupported:
 			daemonVersion, daemonAPIs = refused.Data.DaemonVersion, refused.Data.APIVersions
-		case errors.Is(err, ErrDisconnected) && restarts < 3 && ctx.Err() == nil:
-			continue // it was on its way out
+		case errors.Is(err, ErrDisconnected) && drops < 3 && ctx.Err() == nil:
+			drops++
+			continue
 		default:
 			l.fail(ErrClosed)
 			return nil, err
 		}
+		drops = 0
 		if !c.opts.NoStart && restarts < 3 &&
 			shouldRestart(c.opts.Version, c.opts.APIVersions, daemonVersion, daemonAPIs) {
 			// Another client may have asked first; either way it goes.
@@ -241,6 +245,7 @@ func (c *Client) connect(ctx context.Context) (*link, error) {
 				l.fail(ErrClosed)
 				return nil, fmt.Errorf("restarting the older tend daemon: %w", serr)
 			}
+			restarts++
 			continue
 		}
 		if err != nil {
