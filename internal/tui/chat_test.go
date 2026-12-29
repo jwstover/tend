@@ -17,6 +17,7 @@ import (
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/vcs"
 	"github.com/jwstover/tend/internal/wire"
 )
 
@@ -387,7 +388,7 @@ func TestPermissionDetailOfAnEdit(t *testing.T) {
 		{ID: "g:9", Kind: api.TranscriptOther, Data: json.RawMessage(
 			`{"id":1,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"z","rawInput":{"command":"nope"}}}}`)},
 	}
-	got := permissionDetail(task.SessionPermission{Holder: "h", RPCID: "1"}, items)
+	got := detailOf(items)
 	want := []string{"/w/a.txt", "- old", "+ new"}
 	if !slices.Equal(got, want) {
 		t.Errorf("detail = %q, want %q", got, want)
@@ -466,4 +467,18 @@ func TestChatExit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// detailOf is what a request with RPC id 1 shows, its diffs as marked lines.
+func detailOf(items []api.TranscriptItem) []string {
+	out, diffs := newChatCache(80).permissionDetail(task.SessionPermission{Holder: "h", RPCID: "1"}, items)
+	for _, f := range diffs {
+		out = append(out, f.Path())
+		for _, h := range f.Hunks {
+			for _, l := range h.Lines {
+				out = append(out, map[vcs.LineKind]string{vcs.LineAdd: "+ ", vcs.LineDel: "- ", vcs.LineContext: "  "}[l.Kind]+l.Text)
+			}
+		}
+	}
+	return out
 }

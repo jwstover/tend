@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/vcs"
 	"github.com/jwstover/tend/internal/wire"
 )
 
@@ -60,10 +62,17 @@ type chatState struct {
 	items   []api.TranscriptItem
 	follow  *chatFollow
 	cache   *chatCache
-	running []runningTask // what the agent has left running
-	body    []string      // the rendered conversation, permission requests last
-	top     int           // first line shown, when not following
-	bottom  bool          // stay at the end as the conversation grows
+	running []runningTask  // what the agent has left running
+	entries []chatEntry    // the conversation's blocks, permission requests last
+	index   map[string]int // entry id to its place
+	bottom  bool           // stay at the end as the conversation grows
+	anchor  string         // else the entry at the top, and the line of it
+	line    int
+	// selected is the tool call that o unfolds; toggled are those unfolded,
+	// or folded again while allOpen.
+	selected string
+	toggled  map[string]bool
+	allOpen  bool
 
 	input     textarea.Model
 	composing bool
@@ -126,6 +135,7 @@ func (a *app) enterChat(sessionID, taskID int64, agent string) tea.Cmd {
 	a.chat = chatState{
 		gen: a.chat.gen + 1, id: sessionID, taskID: taskID, agent: agent,
 		armedAt: map[int64]time.Time{}, input: newChatInput(), bottom: true, returnMode: back,
+		toggled: map[string]bool{},
 	}
 	a.mode = modeChat
 	a.status = flash{}
@@ -207,21 +217,24 @@ func (a *app) applyChatSession(msg chatSessionMsg) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
-// chatRender rebuilds the conversation's lines.
+// chatRender lists the conversation's blocks again. Rendering waits until
+// one is looked at.
 func (a *app) chatRender() {
 	c := &a.chat
 	if c.cache == nil {
 		return
 	}
-	c.running, _ = c.cache.running(c.items, c.sess.Holder)
-	body := c.cache.lines(a.styles, c.items)
+	c.cache.cwd = c.sess.Cwd
+	var stopped map[string]bool
+	c.running, stopped = c.cache.running(c.items, c.sess.Holder)
+	entries := c.cache.entries(c.items, stopped, c.running)
 	for _, p := range c.perms {
-		if len(body) > 0 {
-			body = append(body, "")
-		}
-		body = append(body, a.permissionLines(p)...)
+		entries = append(entries, chatEntry{id: "perm:" + strconv.FormatInt(p.ID, 10), gap: len(entries) > 0, perm: &p})
 	}
-	c.body = body
+	c.entries, c.index = entries, make(map[string]int, len(entries))
+	for i, e := range entries {
+		c.index[e.id] = i
+	}
 }
 
 // --- layout -----------------------------------------------------------------
@@ -259,21 +272,6 @@ func (a app) runningLines() []string {
 			s.Muted.Render("  ctrl+c stops"))
 	}
 	return out
-}
-
-// chatTop is the first line shown.
-func (a app) chatTop() int {
-	last := max(len(a.chat.body)-a.chatPage(), 0)
-	if a.chat.bottom {
-		return last
-	}
-	return min(max(a.chat.top, 0), last)
-}
-
-func (a *app) chatScroll(by int) {
-	last := max(len(a.chat.body)-a.chatPage(), 0)
-	top := min(max(a.chatTop()+by, 0), last)
-	a.chat.top, a.chat.bottom = top, top >= last
 }
 
 // --- keys -------------------------------------------------------------------
@@ -334,13 +332,21 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+u":
 		a.chatScroll(-a.chatPage() / 2)
 	case "g":
-		a.chatScroll(-len(a.chat.body))
+		a.moveTo(chatPos{})
+	case "tab", "J":
+		a.selectTool(1)
+	case "shift+tab", "K":
+		a.selectTool(-1)
+	case "o", "l", "space":
+		a.toggleOutput()
+	case "Z":
+		a.foldAll()
 	case "G":
 		a.chat.bottom = true
 	case "X":
 		a.armSessionStop()
 	case "?":
-		a.status = flash{text: "i type · 1-9 answer · ctrl+c interrupt or stop · /exit or X end session · ctrl+g $EDITOR · q back"}
+		a.status = flash{text: "i type · J/K select · o unfold · Z all · 1-9 answer · ctrl+c interrupt or stop · /exit or X end · q back"}
 	default:
 		if n, ok := chatOption(msg); ok {
 			return a, a.chatAnswer(n)
@@ -563,12 +569,12 @@ func (a *app) applyChatEditor(msg chatEditorMsg) tea.Cmd {
 func (a app) chatView() string {
 	c := a.chat
 	page := a.chatPage()
-	top := a.chatTop()
+	window, _, _ := a.chatWindow()
 	lines := make([]string, 0, a.bodyHeight)
-	for i := top; i < len(c.body) && len(lines) < page; i++ {
-		lines = append(lines, "  "+c.body[i])
+	for _, l := range window {
+		lines = append(lines, "  "+l)
 	}
-	if len(c.body) == 0 {
+	if len(c.entries) == 0 {
 		note := "no conversation yet"
 		switch {
 		case c.problem != "":
@@ -609,7 +615,7 @@ func (a app) chatStatusLine() string {
 	if c.sending {
 		parts = append(parts, s.Muted.Render("sending"+s.Glyphs.Ellipsis))
 	}
-	if !a.chat.bottom && a.chatTop() < len(c.body)-a.chatPage() {
+	if !c.bottom {
 		parts = append(parts, s.Muted.Render("↓ more below (G)"))
 	}
 	line := "  " + strings.Join(parts, sep)
@@ -620,7 +626,7 @@ func (a app) chatStatusLine() string {
 		line += sep + chatAlert(s).Render("approval needed: press its number")
 	case c.sess.Error != "":
 		line += sep + chatAlert(s).Render(oneLine(c.sess.Error))
-	case c.problem != "" && len(c.body) > 0:
+	case c.problem != "" && len(c.entries) > 0:
 		line += sep + chatAlert(s).Render(oneLine(c.problem))
 	}
 	return line
@@ -650,7 +656,11 @@ func (a app) permissionLines(p task.SessionPermission) []string {
 	bar := red.Render("┃ ")
 	lines := []string{bar + red.Bold(true).Render("Approval needed: ") +
 		s.Title.Render(truncTail(oneLine(p.Title), max(width-20, 10), s.Glyphs.Ellipsis))}
-	detail := permissionDetail(p, a.chat.items)
+	var detail []string
+	var diffs []vcs.File
+	if a.chat.cache != nil {
+		detail, diffs = a.chat.cache.permissionDetail(p, a.chat.items)
+	}
 	if len(detail) > chatDetailLines {
 		detail = append(detail[:chatDetailLines],
 			fmt.Sprintf("%s %d more lines", s.Glyphs.Ellipsis, len(detail)-chatDetailLines))
@@ -659,6 +669,9 @@ func (a app) permissionLines(p task.SessionPermission) []string {
 		for _, l := range wrapText(d, width) {
 			lines = append(lines, bar+s.Dimmed.Render(l))
 		}
+	}
+	for _, l := range editLines(s, diffs, width, chatDetailLines) {
+		lines = append(lines, bar+l)
 	}
 	lines = append(lines, bar)
 	current := len(a.chat.perms) > 0 && a.chat.perms[0].ID == p.ID
@@ -688,7 +701,7 @@ func (a app) chatHints() [][2]string {
 		if len(a.chat.perms) > 0 {
 			hints = [][2]string{{"1-9", "answer"}}
 		}
-		hints = append(hints, [][2]string{{"i", "type"}, {"j/k", "scroll"}, {"X", "end"}, {"q", "back"}}...)
+		hints = append(hints, [][2]string{{"i", "type"}, {"j/k", "scroll"}, {"J/K", "select"}, {"o", "unfold"}, {"X", "end"}, {"q", "back"}}...)
 	}
 	switch {
 	case a.chatBusy():

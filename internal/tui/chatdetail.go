@@ -14,6 +14,7 @@ import (
 
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/vcs"
 )
 
 type toolContent struct {
@@ -24,6 +25,11 @@ type toolContent struct {
 	Content *struct {
 		Text string `json:"text"`
 	} `json:"content"`
+	// Meta of a diff says what happened to the file, from an agent that
+	// sends the whole of it.
+	Meta struct {
+		Kind string `json:"kind"`
+	} `json:"_meta"`
 }
 
 type toolCall struct {
@@ -32,6 +38,7 @@ type toolCall struct {
 	Content    []toolContent   `json:"content"`
 	Locations  []struct {
 		Path string `json:"path"`
+		Line int    `json:"line"`
 	} `json:"locations"`
 }
 
@@ -61,18 +68,22 @@ func permissionCall(p task.SessionPermission, items []api.TranscriptItem) (call 
 	return call
 }
 
-// permissionDetail is the request in plain lines: the command or input, and
-// for an edit each file with what goes out and what comes in.
-func permissionDetail(p task.SessionPermission, items []api.TranscriptItem) []string {
-	call := permissionCall(p, items)
+// permissionDetail is what a request asks to do: the command or input in
+// plain lines, or for an edit each file's diff.
+func (c *chatCache) permissionDetail(p task.SessionPermission, items []api.TranscriptItem) (out []string, diffs []vcs.File) {
+	// The request as the agent sent it does not change once found.
+	call, ok := c.requests[p.ID]
+	if !ok {
+		if call = permissionCall(p, items); call.ToolCallID != "" {
+			c.requests[p.ID] = call
+		}
+	}
 	if call.ToolCallID != "" {
 		for _, it := range slices.Backward(items) {
 			if it.Kind != api.TranscriptToolCall || it.ToolCallID != call.ToolCallID {
 				continue
 			}
-			var d struct {
-				Content []toolContent `json:"content"`
-			}
+			var d callData
 			_ = json.Unmarshal(it.Data, &d)
 			if len(call.Content) == 0 {
 				call.Content = d.Content
@@ -87,26 +98,23 @@ func permissionDetail(p task.SessionPermission, items []api.TranscriptItem) []st
 		call.RawInput = json.RawMessage(p.Detail)
 	}
 
-	var diffs, notes []string
+	var notes []string
 	seen := map[string]bool{}
-	for _, c := range call.Content {
+	for _, part := range call.Content {
 		switch {
-		case c.Type == "diff":
-			seen[c.Path] = true
-			diffs = append(diffs, c.Path)
-			if c.OldText != nil {
-				diffs = append(diffs, marked("- ", *c.OldText)...)
+		case part.Type == "diff" && part.NewText != nil:
+			seen[part.Path] = true
+			start := 0
+			if part.Meta.Kind != "" {
+				start = 1
 			}
-			if c.NewText != nil {
-				diffs = append(diffs, marked("+ ", *c.NewText)...)
-			}
-		case c.Content != nil && c.Content.Text != "" &&
-			!bytes.Contains(call.RawInput, []byte(c.Content.Text)):
+			diffs = append(diffs, editDiff(c.relative(part.Path), part.OldText, *part.NewText, start))
+		case part.Content != nil && part.Content.Text != "" &&
+			!bytes.Contains(call.RawInput, []byte(part.Content.Text)):
 			// A note the input does not already say.
-			notes = append(notes, strings.Split(c.Content.Text, "\n")...)
+			notes = append(notes, strings.Split(part.Content.Text, "\n")...)
 		}
 	}
-	var out []string
 	// An edit's input repeats its diff.
 	if len(diffs) == 0 {
 		out = inputLines(call.RawInput)
@@ -116,7 +124,7 @@ func permissionDetail(p task.SessionPermission, items []api.TranscriptItem) []st
 			}
 		}
 	}
-	return append(append(out, notes...), diffs...)
+	return append(out, notes...), diffs
 }
 
 func marked(mark, text string) []string {
