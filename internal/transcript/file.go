@@ -6,7 +6,7 @@
 //
 // The file only grows, as far as anyone reading it can tell: a later line
 // with the same id replaces the earlier one. Its format follows the API's
-// "only add" rule (testdata/format holds a sample of each release). It
+// "only add" rule (testdata/released holds a sample of each release). It
 // imports only internal/api; what the items are made from is
 // internal/transcript/fromacp.
 package transcript

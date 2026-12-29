@@ -153,10 +153,14 @@ func (d *driver) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case rec := <-records:
+			recap := d.conv.recapping()
 			events := d.conv.apply(rec)
 			d.record(ctx, rec)
 			if len(events) > 0 {
-				d.active = time.Now()
+				// tend's own recap does not make an idle session active.
+				if !recap && !d.conv.recapping() {
+					d.active = time.Now()
+				}
 				if err := d.save(ctx, rec.Next, events); err != nil {
 					over = d.saveFailed(ctx, err)
 					continue
@@ -269,7 +273,7 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 			d.turnDone(e.key, &u)
 			changed = true
 		case evPermission:
-			if strings.HasPrefix(d.conv.turn, keyRecap) {
+			if d.conv.recapping() {
 				continue // refused without asking
 			}
 			u.Permission, changed = permissionOf(e.rpcID, d.conv.permissions[e.rpcID]), true
@@ -465,7 +469,7 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		return false
 	}
 	switch turn := d.conv.turn; {
-	case strings.HasPrefix(turn, keyRecap):
+	case d.conv.recapping():
 		if d.recapSince.IsZero() {
 			d.recapSince = time.Now()
 		}
@@ -644,7 +648,7 @@ func (d *driver) answer(ctx context.Context) error {
 		if d.inflight[key] {
 			continue
 		}
-		if strings.HasPrefix(d.conv.turn, keyRecap) {
+		if d.conv.recapping() {
 			d.respond(key, p.rawID, acp.Cancelled())
 			continue
 		}
@@ -710,6 +714,13 @@ func (d *driver) change(ctx context.Context) error {
 	if err != nil {
 		return finish(err)
 	}
+	save := func() error {
+		return d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), sess.ID, d.name(), task.SessionUpdate{
+			Offset: max(d.conv.next, d.offset),
+			Model:  d.conv.config[acp.OptionModel].CurrentValue,
+			Mode:   d.conv.config[acp.OptionMode].CurrentValue,
+		})
+	}
 	// Both are sent, so that both are confirmed again.
 	for _, option := range []struct{ suffix, id, want, have string }{
 		{":model", acp.OptionModel, c.model, sess.Model},
@@ -718,7 +729,11 @@ func (d *driver) change(ctx context.Context) error {
 		key := keyOption + c.key + option.suffix
 		if rep, ok := d.conv.reply[key]; ok {
 			if rep.err != nil {
-				// Refused: nothing changed by it.
+				// Refused: nothing changed by it, but the model may have
+				// been changed before the mode was refused.
+				if err := save(); err != nil {
+					return finish(err)
+				}
 				return finish(wire.Errorf(api.ErrInvalid, "the agent refused %s %q: %s", option.id, d.conv.sent[key], rep.err.Message))
 			}
 			if !d.conv.confirmed(key, option.id) {
@@ -733,12 +748,7 @@ func (d *driver) change(ctx context.Context) error {
 		})
 		return nil
 	}
-	u := task.SessionUpdate{
-		Offset: max(d.conv.next, d.offset),
-		Model:  d.conv.config[acp.OptionModel].CurrentValue,
-		Mode:   d.conv.config[acp.OptionMode].CurrentValue,
-	}
-	return finish(d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), sess.ID, d.name(), u))
+	return finish(save())
 }
 
 // close ends a session asked to stop, or lets go of an idle one.

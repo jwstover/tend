@@ -448,6 +448,13 @@ func TestSetOptions(t *testing.T) {
 	if got := r.get(sess.ID); got.Mode != "yolo" || got.Status != api.StatusIdle {
 		t.Fatalf("session = %+v", got)
 	}
+	// The model is changed first, and stays changed when the mode is refused.
+	if err := set("large", "nonsense"); kindOf(err) != api.ErrInvalid {
+		t.Fatalf("a refused mode: %v", err)
+	}
+	if got := r.get(sess.ID); got.Model != "large" || got.Mode != "yolo" {
+		t.Fatalf("session after half a change = %+v", got)
+	}
 	r.flag("lie-mode", true)
 	if err := set("", "ask"); err == nil {
 		t.Fatal("an unconfirmed mode was accepted")
@@ -490,6 +497,20 @@ func TestIdleCloseAndResumeByPrompt(t *testing.T) {
 	}
 	if err := r.answer(a, "allow"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The recap an idle session is asked for is not activity: the session closes
+// once it is in, not another idle time later.
+func TestIdleCloseFollowsTheRecap(t *testing.T) {
+	const idle = 3 * time.Second
+	r := newRig(t, idle.String())
+	r.start("one", "say hi")
+	r.eventually("the recap", func() bool { return len(r.recaps()) == 1 })
+	recapped := time.Now()
+	r.eventually("the idle close", func() bool { return r.holders() == 0 })
+	if took := time.Since(recapped); took >= idle {
+		t.Errorf("closed %v after the recap", took)
 	}
 }
 

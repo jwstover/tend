@@ -332,14 +332,6 @@ func (s *Store) OpenPrompt(ctx context.Context, sessionID int64) (task.SessionPr
 	return promptToDomain(row), true, nil
 }
 
-// SetPromptState moves an unfinished prompt on.
-func (s *Store) SetPromptState(ctx context.Context, id int64, state task.PromptState) error {
-	if _, err := s.q.SetSessionPromptState(ctx, gen.SetSessionPromptStateParams{State: string(state), ID: id}); err != nil {
-		return fmt.Errorf("updating prompt %d: %w", id, err)
-	}
-	return nil
-}
-
 // InterruptSession drops a session's queued prompt and asks for the one the
 // agent has to be interrupted.
 func (s *Store) InterruptSession(ctx context.Context, id int64) error {
