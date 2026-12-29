@@ -46,6 +46,10 @@ const (
 var chatArmDelay = 600 * time.Millisecond
 
 type chatState struct {
+	// takeover is set when the session is a paused step's: leaving asks
+	// what its run does next (takeover.go).
+	takeover takeoverRef
+
 	// gen tells this opening of the view from earlier ones: a message for
 	// another is stale.
 	gen int
@@ -156,11 +160,16 @@ func (a *app) enterChat(sessionID, taskID int64, agent string) tea.Cmd {
 }
 
 func (a *app) leaveChat() tea.Cmd {
+	ref, busy := a.chat.takeover, a.chat.takeover.set() && a.chatBusy()
 	a.chat.follow.stop()
 	a.chat = chatState{gen: a.chat.gen + 1, returnMode: a.chat.returnMode}
 	a.mode = a.chat.returnMode
 	a.resize()
-	return tea.Batch(a.reloadCmd(), a.syncDetail(true))
+	cmds := []tea.Cmd{a.reloadCmd(), a.syncDetail(true)}
+	if ref.set() {
+		cmds = append(cmds, a.takeoverLeft(ref, busy))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (a *app) chatCompose() tea.Cmd {

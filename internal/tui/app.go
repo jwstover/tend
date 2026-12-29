@@ -450,9 +450,7 @@ type (
 	// returning; last_active_at is only bumped on a clean exit. since is
 	// the transcript's line count at the moment it was resumed (see
 	// resumeSessionCmd), passed to recapSessionCmd to scope the recap to
-	// only what happened after that point. takeover is set when the
-	// resume was a takeover of a paused run's step (takeover.go): the
-	// return then opens the takeover picker rather than firing a recap.
+	// only what happened after that point.
 	sessionResumedMsg struct {
 		sessionRowID int64
 		taskID       int64
@@ -460,7 +458,6 @@ type (
 		externalID   string
 		since        int
 		backgrounded bool
-		takeover     takeoverRef
 		err          error
 	}
 	// takeoverReturnedMsg carries what the takeover picker needs once the
@@ -1036,6 +1033,13 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case openChatMsg:
 		return a, a.enterChat(msg.sess.ID, msg.sess.TaskID, msg.sess.Agent)
 
+	case takeoverChatMsg:
+		cmd := a.enterChat(msg.sess.ID, msg.sess.TaskID, msg.sess.Agent)
+		a.chat.takeover = msg.ref
+		a.status = flash{kind: flashEdit, text: fmt.Sprintf(
+			"run %d is paused — leave the chat to say what it does next", msg.ref.runID)}
+		return a, cmd
+
 	case tea.PasteMsg:
 		if a.mode == modeChat && !a.modal.Active() && a.promptKind == promptNone {
 			return a.chatPaste(msg)
@@ -1153,9 +1157,6 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case sessionResumedMsg:
-		if msg.takeover.set() {
-			return a, a.takeoverReturned(msg)
-		}
 		if msg.err != nil {
 			a.status = flash{text: "claude: " + msg.err.Error(), isErr: true}
 			return a, nil

@@ -121,22 +121,17 @@ func (a app) chooseSessionPickerRow(row int) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// resumeGuardedCmd is resumeSessionCmd behind the takeover guard: a
-// session that ran a workflow step is refused while its run is live and
-// not paused, since the runner still owns that transcript and a second
-// claude on it -- interactive on top of headless -- is exactly the
-// hazard tmux-backed backgrounding exists to avoid. Pausing the run
-// (`p` in the run view) is what hands the session over; the flash says
-// so. An ordinary session, or a step session of an ended run, resumes as
-// before. A step session of a paused run whose step is still unfinished
-// is a takeover (takeover.go): the resume waits for the runner to let
-// go and the takeover picker opens on return, exactly as `t` in the run
-// view does. The check is a store read, so it runs as a Cmd and the
-// resume follows inside it.
+// resumeGuardedCmd is resumeSessionCmd behind the takeover guard. A step's
+// conversation opens in the chat view, where the daemon refuses a prompt
+// while its run is running it; on a paused run whose step is unfinished that
+// is a takeover (takeover.go). A step `claude -p` ran is refused while its
+// run is live and not paused, since something may still be writing its
+// transcript. An ordinary session resumes as it always did. The check is a
+// store read, so it runs as a Cmd and the resume follows inside it.
 func (a app) resumeGuardedCmd(sess task.Session) tea.Cmd {
 	if sess.StepRunID == nil {
 		return func() tea.Msg {
-			return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), "", takeoverRef{})()
+			return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), "")()
 		}
 	}
 	stepRunID := *sess.StepRunID
@@ -149,18 +144,18 @@ func (a app) resumeGuardedCmd(sess task.Session) tea.Cmd {
 		if err != nil {
 			return errMsg{err}
 		}
-		if !run.State.Terminal() && run.State != workflow.RunPaused {
-			return statusMsg{isErr: true, text: fmt.Sprintf(
-				"session belongs to run %d, which is %s — pause the run first (v, then p) to take it over",
-				run.ID, run.State)}
-		}
 		if run.State == workflow.RunPaused && !sr.Finished() {
 			if err := a.waitRunnerGone(run); err != nil {
 				return statusMsg{isErr: true, text: err.Error()}
 			}
-			return takeoverResume(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel, takeoverRef{runID: run.ID, stepRunID: sr.ID})()
+			return a.openTakeover(sess, takeoverRef{runID: run.ID, stepRunID: sr.ID})
 		}
-		return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel, takeoverRef{})()
+		if sess.Agent == "" && !run.State.Terminal() && run.State != workflow.RunPaused {
+			return statusMsg{isErr: true, text: fmt.Sprintf(
+				"session belongs to run %d, which is %s — pause the run first (v, then p) to take it over",
+				run.ID, run.State)}
+		}
+		return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel)()
 	}
 }
 
@@ -350,7 +345,7 @@ func sessionKind(sess task.Session) string {
 // systemPrompt it only matters for the fresh-process path, since an
 // already-running session (the attach branch) keeps whatever it was
 // launched with.
-func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel string, ref takeoverRef) tea.Cmd {
+func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel string) tea.Cmd {
 	if sess.Host != "" {
 		// Its terminal is the host's: a resume here would be a second
 		// claude on the same transcript.
@@ -411,7 +406,6 @@ func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel stri
 			externalID:   sess.ExternalID,
 			since:        since,
 			backgrounded: bg,
-			takeover:     ref,
 			err:          err,
 		}
 	})

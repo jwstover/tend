@@ -11,34 +11,28 @@ import (
 	"github.com/jwstover/tend/internal/workflow"
 )
 
-// Taking over a workflow step (tend task #184): moving from watching a run
-// to driving it, over the existing resume path. A headless step is one
-// claude session (`claude -p --session-id`), and the same session resumes
-// interactively (`claude --resume`) once nothing else is driving it -- so
-// a takeover is: make the runner let go, then resume the step's session
-// exactly as `r` resumes any session.
+// Taking over a workflow step (tend tasks #184, #335): moving from watching
+// a run to driving it. A step is a session the daemon runs, so a takeover is:
+// make the run let go, then type into the step's conversation.
 //
-//  1. `t` in the run view (or `r` on a paused run's step session)
-//     pauses the run. The daemon SIGTERMs the step's claude (whose
-//     transcript stays resumable), and the TUI waits until the daemon says
-//     it is no longer driving the run (waitRunnerGone).
-//  2. The step's session is resumed interactively, tmux-wrapped, with the
-//     step's MCP tools bound (finish_step works by hand too), and the
-//     terminal handed over -- resumeSessionCmd with a takeoverRef.
-//  3. On return the takeover picker asks what the run should do now:
+//  1. `t` in the run view (or `r` on a paused run's step session) pauses the
+//     run. The daemon interrupts the step's turn, and the TUI waits until it
+//     says it is no longer driving the run (waitRunnerGone).
+//  2. The step's conversation opens in the chat view (chat.go). A step
+//     `claude -p` ran before the upgrade is first taken on by the daemon
+//     (session.resume).
+//  3. On leaving it the takeover picker asks what the run should do now:
 //     continue (pick this step's outcome and a deliverable, and the run
-//     routes on it; or just resume when finish_step was already called
-//     from inside the session), hand the step back to be finished
-//     headlessly, rerun the step from scratch on a fresh session, or
-//     abandon the run. Every resume is run.resume, the same as `tend
-//     workflow resume`.
+//     routes on it; or just resume when finish_step was already called from
+//     inside the session), hand the step back to be finished by itself,
+//     rerun the step from scratch on a fresh session, or abandon the run.
+//     Every resume is run.resume, the same as `tend workflow resume`.
 //
 // A gate has no session; taking one over is approving or rejecting it,
 // and `t` says so.
 
-// takeoverRef names the step a session resume was a takeover of. The zero
-// value means an ordinary resume; it rides on sessionResumedMsg so Update
-// can tell the two apart when the terminal comes back.
+// takeoverRef names the step a conversation was opened to take over. The
+// zero value means an ordinary visit; it rides on the chat view's state.
 type takeoverRef struct {
 	runID     int64
 	stepRunID int64
@@ -47,12 +41,10 @@ type takeoverRef struct {
 // set reports whether the ref marks a takeover.
 func (r takeoverRef) set() bool { return r.stepRunID != 0 }
 
-// takeoverResume is resumeSessionCmd behind a seam: the takeover path
-// fires from Update paths the tests drive, and this repo's dev machine has
-// claude installed, so without a stub a test would hand the terminal to a
-// real claude. Tests swap in a Cmd that yields the returning message.
-var takeoverResume = func(sess task.Session, dbPath, systemPrompt, advisorModel string, ref takeoverRef) tea.Cmd {
-	return resumeSessionCmd(sess, dbPath, systemPrompt, advisorModel, ref)
+// takeoverChatMsg opens a step's conversation as a takeover.
+type takeoverChatMsg struct {
+	sess task.Session
+	ref  takeoverRef
 }
 
 // How long a takeover waits for a paused run's runner to exit before
@@ -139,10 +131,8 @@ func (a *app) takeoverStep() tea.Cmd {
 	return a.takeoverCmd(run, cur)
 }
 
-// takeoverCmd pauses a running run, waits for its runner to exit, finds
-// the step's session row and resumes it as a takeover. Everything here
-// reads or writes the store or waits on tmux, so it is one Cmd; the
-// resume's own message (tea.ExecProcess's) is what it yields.
+// takeoverCmd pauses a running run, waits for it to let go and opens the
+// step's conversation.
 func (a app) takeoverCmd(run workflow.Run, cur workflow.StepRun) tea.Cmd {
 	return func() tea.Msg {
 		if run.State == workflow.RunRunning {
@@ -153,48 +143,68 @@ func (a app) takeoverCmd(run workflow.Run, cur workflow.StepRun) tea.Cmd {
 		if err := a.waitRunnerGone(run); err != nil {
 			return statusMsg{isErr: true, text: err.Error()}
 		}
-		sessions, err := a.store.ListSessionsForTask(a.ctx, run.TaskID)
+		sess, ok, err := a.stepSession(run.TaskID, cur.ID)
 		if err != nil {
 			return errMsg{err}
 		}
-		for _, sess := range sessions {
-			if sess.ExternalID == cur.SessionExternalID {
-				return takeoverResume(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), cur.AdvisorModel, takeoverRef{runID: run.ID, stepRunID: cur.ID})()
-			}
+		if !ok {
+			return statusMsg{isErr: true, text: fmt.Sprintf("no session row for step run %d", cur.ID)}
 		}
-		return statusMsg{isErr: true, text: fmt.Sprintf("no session row for step run %d", cur.ID)}
+		return a.openTakeover(sess, takeoverRef{runID: run.ID, stepRunID: cur.ID})
 	}
+}
+
+// stepSession is the newest session of a step run.
+func (a app) stepSession(taskID, stepRunID int64) (task.Session, bool, error) {
+	sessions, err := a.store.ListSessionsForTask(a.ctx, taskID)
+	if err != nil {
+		return task.Session{}, false, err
+	}
+	var found task.Session
+	ok := false
+	for _, sess := range sessions {
+		if sess.StepRunID == nil || *sess.StepRunID != stepRunID {
+			continue
+		}
+		// One the daemon runs has the conversation as it stands; the other
+		// kind is what it went on from.
+		if !ok || found.Agent == "" && sess.Agent != "" || (found.Agent == "") == (sess.Agent == "") && sess.ID > found.ID {
+			found, ok = sess, true
+		}
+	}
+	return found, ok, nil
+}
+
+// openTakeover is the message that opens sess to be taken over. A step
+// `claude -p` ran has the daemon take its session on first.
+func (a app) openTakeover(sess task.Session, ref takeoverRef) tea.Msg {
+	if sess.Agent == "" {
+		if sess.TmuxSession != "" && sessionAlive(sess) {
+			return statusMsg{isErr: true, text: "this step is still open in tmux; exit it there, then press t again"}
+		}
+		if err := a.sessions.Resume(a.ctx, sess.ID); err != nil {
+			return errMsg{err}
+		}
+		var err error
+		if sess, err = a.store.GetSession(a.ctx, sess.ID); err != nil {
+			return errMsg{err}
+		}
+	}
+	return takeoverChatMsg{sess: sess, ref: ref}
 }
 
 // --- back from the session ------------------------------------------------
 
-// takeoverReturned handles the terminal coming back from a takeover. An
-// error is reported and the run stays paused. A backgrounded session is
-// still a live claude on the step's transcript, so nothing may resume the
-// run yet: the flash says how to get back in. A clean return touches the
-// session and re-reads the run for the picker (loadTakeoverPicker).
-//
-// No recap fires here, unlike an ordinary resume: recapSessionCmd is a
-// `claude -p --resume` on the same session id, which would race the
-// runner's own headless resume if the step is handed back, and the step's
-// outcome and deliverable are the record of what the session did.
-func (a *app) takeoverReturned(msg sessionResumedMsg) tea.Cmd {
-	ref := msg.takeover
-	if msg.err != nil {
-		a.status = flash{text: "claude: " + msg.err.Error(), isErr: true}
+// takeoverLeft handles the chat view of a takeover being left. An agent
+// still at work keeps the run paused, since nothing may drive the step under
+// it; otherwise the picker asks what the run should do.
+func (a *app) takeoverLeft(ref takeoverRef, busy bool) tea.Cmd {
+	if busy {
+		a.status = flash{kind: flashEdit, text: fmt.Sprintf(
+			"the agent is still working; run %d stays paused — t goes back to it", ref.runID)}
 		return nil
 	}
-	if msg.backgrounded {
-		return a.mutate(flash{kind: flashEdit, text: fmt.Sprintf(
-			"session backgrounded; run %d stays paused — t reattaches, p resumes once the session has exited", ref.runID)},
-			func() error { return a.store.TouchSession(a.ctx, msg.sessionRowID) })
-	}
-	return func() tea.Msg {
-		if err := a.store.TouchSession(a.ctx, msg.sessionRowID); err != nil {
-			return errMsg{err}
-		}
-		return a.loadTakeoverPicker(ref)()
-	}
+	return a.loadTakeoverPicker(ref)
 }
 
 // loadTakeoverPicker re-reads the run and step run a takeover was of and
@@ -273,24 +283,24 @@ func takeoverChoices(run workflow.Run, sr workflow.StepRun, stepName string) []c
 	if sr.Finished() {
 		out = append(out, choiceRow{
 			label: "continue the run",
-			desc:  fmt.Sprintf("%s handed off as %s; a runner routes on it", stepName, sr.Outcome),
+			desc:  fmt.Sprintf("%s handed off as %s; the run routes on it", stepName, sr.Outcome),
 			act:   closing(func(a *app) tea.Cmd { return a.resumeRunCmd(run.ID, "") }),
 		})
 	} else {
 		out = append(out,
 			choiceRow{
 				label: "continue the run",
-				desc:  "finish " + stepName + " by hand: pick its outcome, paste a deliverable, and a runner routes on it",
+				desc:  "finish " + stepName + " by hand: pick its outcome, paste a deliverable, and the run routes on it",
 				act:   func(a *app) tea.Cmd { return a.chooseTakeoverOutcome() },
 			},
 			choiceRow{
 				label: "hand the step back",
-				desc:  "a runner continues this session headlessly and finishes the step",
+				desc:  "the run goes on with this conversation and finishes the step",
 				act:   closing(func(a *app) tea.Cmd { return a.resumeRunCmd(run.ID, stepName+" handed back") }),
 			},
 			choiceRow{
 				label: "rerun the step",
-				desc:  "a fresh session on the same step run; the runner starts " + stepName + " over",
+				desc:  "a fresh session on the same step run starts " + stepName + " over",
 				act:   closing(func(a *app) tea.Cmd { return a.rerunStepCmd(run.ID, stepName) }),
 			})
 	}
