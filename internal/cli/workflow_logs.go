@@ -111,8 +111,6 @@ func showLogs(ctx context.Context, out io.Writer, s WorkflowStore, runs RunContr
 
 	// A step run over ACP keeps a conversation, one that `claude -p` ran a
 	// stream-json log.
-	// A step run over ACP keeps a conversation, one that `claude -p` ran a
-	// stream-json log.
 	render := agent.RenderStreamLine
 	if transcript.IsPath(sr.LogPath) {
 		render = (&transcript.Renderer{}).Line

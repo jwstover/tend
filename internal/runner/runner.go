@@ -1,7 +1,5 @@
 // Package runner drives one workflow run from step to step. The daemon
-// (internal/runhost) runs one Runner per live run; the hidden `tend
-// workflow run <run-id>` still runs one on its own, as the tmux sessions
-// started before the daemon did.
+// (internal/runhost) runs one Runner per live run.
 //
 // The loop, from tend task #179:
 //
