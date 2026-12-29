@@ -568,7 +568,15 @@ func stepParams(out *acp.Setup, s setup) {
 	}
 	code["emitRawSDKMessages"] = []any{map[string]any{"type": "result"}}
 	options, _ := code["options"].(map[string]any)
-	if options != nil && s.step.AdvisorModel != "" {
+	if options == nil {
+		return
+	}
+	// The model claude starts on, as `claude --model` took it: any alias or
+	// full id.
+	if s.step.Model != "" {
+		options["model"] = s.step.Model
+	}
+	if s.step.AdvisorModel != "" {
 		options["extraArgs"] = map[string]any{"advisor": s.step.AdvisorModel}
 	}
 }

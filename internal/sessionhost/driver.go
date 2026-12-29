@@ -307,7 +307,7 @@ func (d *driver) save(ctx context.Context, next int64, events []event) error {
 			u.Withdrawn, changed = e.rpcID, true
 		case evConfig:
 			if d.isReady {
-				u.Model = d.conv.config[acp.OptionModel].CurrentValue
+				u.Model = d.model()
 				u.Mode = d.conv.config[acp.OptionMode].CurrentValue
 				changed = true
 			}
@@ -622,6 +622,9 @@ func (d *driver) handshake(ctx context.Context, sess task.Session) (ready bool, 
 			}
 			continue
 		}
+		if option.key == keyModel && d.createdWith(option.want) {
+			continue
+		}
 		have, listed := d.conv.config[option.id]
 		if !listed {
 			return false, unavailable("the agent has no %s setting, so the session was stopped before any prompt", option.id)
@@ -641,6 +644,32 @@ func (d *driver) handshake(ctx context.Context, sess task.Session) (ready bool, 
 		return false, nil
 	}
 	return true, nil
+}
+
+// createdModel is the model a session was made with (stepParams), "" when
+// its model is set afterwards. Claude's adapter answers a config option with
+// its own name for a model, so a full id could not be confirmed there.
+func (d *driver) createdModel() string {
+	if d.setup.step == nil || d.setup.agent.Name() != workflow.AgentClaude {
+		return ""
+	}
+	return d.setup.step.Model
+}
+
+// createdWith reports whether the model wanted, the first of those given, is
+// the one the session was made with.
+func (d *driver) createdWith(want ...string) bool {
+	created := d.createdModel()
+	return created != "" && firstOf(want...) == created
+}
+
+// model is the session's model: the one it was made with, until another is
+// set, else what the agent says it is.
+func (d *driver) model() string {
+	if created := d.createdModel(); created != "" && !d.conv.modelSet() {
+		return created
+	}
+	return d.conv.config[acp.OptionModel].CurrentValue
 }
 
 // defaultMode is the mode of a session that asked for none.
@@ -663,7 +692,7 @@ func (d *driver) externalID(open string, result acp.SetupResult, sess task.Sessi
 // announce saves a session that has become ready, making its row if it is
 // new, and tells whoever waits.
 func (d *driver) announce(ctx context.Context, sess task.Session) error {
-	model := d.conv.config[acp.OptionModel].CurrentValue
+	model := d.model()
 	mode := d.conv.config[acp.OptionMode].CurrentValue
 	externalID := ""
 	if result, ok := d.conv.setupResult(keyNew); ok {
@@ -768,7 +797,7 @@ func (d *driver) change(ctx context.Context) error {
 	save := func() error {
 		return d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), sess.ID, d.name(), task.SessionUpdate{
 			Offset: max(d.conv.next, d.offset),
-			Model:  d.conv.config[acp.OptionModel].CurrentValue,
+			Model:  d.model(),
 			Mode:   d.conv.config[acp.OptionMode].CurrentValue,
 		})
 	}
@@ -792,6 +821,9 @@ func (d *driver) change(ctx context.Context) error {
 				_ = finish(err)
 				return err
 			}
+			continue
+		}
+		if option.id == acp.OptionModel && d.createdWith(option.want, option.have) && !d.conv.modelSet() {
 			continue
 		}
 		d.request(key, acp.MethodSetConfig, acp.SetConfigParams{

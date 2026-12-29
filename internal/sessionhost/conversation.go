@@ -346,6 +346,15 @@ func (c *conversation) setupResult(key string) (acp.SetupResult, bool) {
 
 // confirmed reports whether the agent answered the setting of an option
 // under key by saying the option now has the value sent.
+func (c *conversation) modelSet() bool {
+	for key := range c.sent {
+		if key == keyModel || (strings.HasPrefix(key, keyOption) && strings.HasSuffix(key, ":model")) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *conversation) confirmed(key, option string) bool {
 	rep, ok := c.reply[key]
 	if !ok || rep.err != nil {
