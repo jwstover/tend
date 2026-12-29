@@ -46,3 +46,16 @@ func TestAStoppedHostFailsNoStep(t *testing.T) {
 		t.Errorf("error = %v, want the runner's own end", err)
 	}
 }
+
+// A tool call refused in a turn the agent took by itself counts, however
+// many it takes after.
+func TestDenialsOfOwnTurnsAddUp(t *testing.T) {
+	c := newConversation()
+	c.rejected = 1
+	c.ownTurnDone("completed")
+	c.rejected = 0
+	c.ownTurnDone("completed")
+	if c.own.Denials != 1 {
+		t.Errorf("denials = %d, want 1", c.own.Denials)
+	}
+}

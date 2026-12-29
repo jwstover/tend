@@ -4,6 +4,7 @@ package sessionhost_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,4 +105,43 @@ func TestStoppingTheDaemonMidStartFailsNoRun(t *testing.T) {
 	r.revive()
 	r.runState(run, api.RunDone)
 	want(t, "prompts", r.did("prompts.txt"), "say hi")
+}
+
+// An agent that dies while its step waits for it has not done the step,
+// though the prompt was answered; nor has one that died with no daemon.
+func TestStepFailsWhenItsAgentDiesWaiting(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		woken, killed bool
+	}{{"waiting", false, false}, {"at work", true, false}, {"with no daemon", false, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, "")
+			run := r.startRun(nil, "wakes x")
+			r.sent("wakes x")
+			sess := r.stepSession(run)
+			r.eventually("the prompt's turn to end", func() bool { return r.get(sess.ID).Status == api.StatusIdle })
+			if c.woken {
+				r.flag("bg-done", true)
+				r.eventually("the agent to wake", func() bool { return len(r.did("woke.txt")) == 1 })
+			}
+			if c.killed {
+				r.kill()
+			}
+			r.flag("die", true)
+			if c.killed {
+				time.Sleep(300 * time.Millisecond)
+				r.revive()
+			}
+			if c.killed { // as after any crash, the step is gone on with
+				r.runState(run, api.RunDone)
+				if got := r.did("prompts.txt"); len(got) != 2 {
+					t.Errorf("prompts = %q, want the step's and one to go on", got)
+				}
+				return
+			}
+			if got := r.runState(run, api.RunFailed); !strings.Contains(got.Run.Error, "exited") {
+				t.Errorf("the run's error = %q", got.Run.Error)
+			}
+		})
+	}
 }

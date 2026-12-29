@@ -81,8 +81,13 @@ func (c *conversation) turnText() (text string, denials int) {
 
 // ownTurnDone keeps how a turn the agent took by itself ended.
 func (c *conversation) ownTurnDone(state string) {
+	before := 0
+	if c.own != nil {
+		before = c.own.Denials
+	}
 	c.own = &task.TurnResult{StopReason: acp.StopEndTurn}
 	c.own.Text, c.own.Denials = c.turnText()
+	c.own.Denials += before // none is lost to the turns after it
 	if state == acp.TaskFailed {
 		if c.own.Error = c.own.Text; c.own.Error == "" {
 			c.own.Error = "a turn the agent took by itself failed"

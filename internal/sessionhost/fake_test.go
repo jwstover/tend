@@ -268,6 +268,9 @@ func (f *fake) turn(id json.RawMessage, text string) {
 		f.chunk("waiting for it")
 		f.reply(id, map[string]any{"stopReason": stop})
 		for !flag("bg-done") {
+			if flag("die") {
+				os.Exit(3)
+			}
 			if slices.Contains(lines("stops.txt"), "bg-1") {
 				return
 			}
@@ -279,6 +282,9 @@ func (f *fake) turn(id json.RawMessage, text string) {
 		f.chunk("it is over: ")
 		record("woke.txt", "woke")
 		for !flag("done") {
+			if flag("die") {
+				os.Exit(3)
+			}
 			if slices.Contains(lines("stops.txt"), "turn-1") {
 				return
 			}

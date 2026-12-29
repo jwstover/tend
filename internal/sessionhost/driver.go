@@ -895,6 +895,7 @@ func (d *driver) fail(ctx context.Context, cause error) {
 	d.cause = cause
 	d.log.warn("stopping a session", cause)
 	if d.setup.sessionID != 0 {
+		d.cutStep(ctx)
 		if _, err := d.h.store.ReleaseSession(ctx, d.setup.sessionID, d.name(), task.SessionEnded, cause.Error()); err != nil {
 			d.log.error("ending a session", err)
 			return
@@ -903,6 +904,25 @@ func (d *driver) fail(ctx context.Context, cause error) {
 	// Gone before whoever waits is told, so that trying again starts anew.
 	d.remove(ctx)
 	d.settle(cause)
+}
+
+// cutStep marks the prompt of a step cut short when its agent goes with work
+// left running: it was answered, but the step was waiting for the rest.
+func (d *driver) cutStep(ctx context.Context) {
+	if d.setup.step == nil || d.conv.turn != "" || len(d.conv.background) == 0 {
+		return
+	}
+	id, err := strconv.ParseInt(d.conv.lastPrompt, 10, 64)
+	if err != nil {
+		return
+	}
+	// One that has handed off is done all the same.
+	if sr, err := d.h.store.GetStepRun(ctx, d.setup.step.ID); err != nil || sr.Finished() {
+		return
+	}
+	if err := d.h.store.CutPrompt(ctx, id); err != nil {
+		d.log.error("marking a step's turn as cut short", err)
+	}
 }
 
 // died is a holder that ended without being asked to by tend.
