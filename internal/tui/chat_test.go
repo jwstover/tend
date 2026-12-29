@@ -539,8 +539,9 @@ func TestChatCompletesTheAgentsCommands(t *testing.T) {
 
 func TestChatChangesModeAndModel(t *testing.T) {
 	m, _, _ := chatOn(t, offers()...)
-	if got := screen(m); !strings.Contains(got, "mode Read-only") {
-		t.Errorf("the mode is not shown by name:\n%s", got)
+	// Once in the header and once under the conversation.
+	if got := screen(m); strings.Count(got, "mode Read-only") != 2 {
+		t.Errorf("the mode is not shown by name in both places:\n%s", got)
 	}
 	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
 	if got := screen(m); !strings.Contains(got, "Auto review") {
