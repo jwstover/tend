@@ -200,9 +200,9 @@ func TestValidateProblems(t *testing.T) {
 			want:  nil,
 		},
 		{
-			name:  "an agent step with no permission mode: headless claude would deny its tool calls",
+			name:  "an agent step with no permission mode depends on the user's own settings",
 			steps: []Step{{ID: 1, Name: "implement", Kind: StepAgent, PromptMD: "Build it."}},
-			want:  []string{"implement: no permission mode: a headless step denies every tool call that would need approval; set one on the step"},
+			want:  []string{"implement: no permission mode: the step runs under your own settings, and a tool call they do not allow stops an unattended run; set a mode on the step"},
 		},
 		{
 			name:  "a gate needs no permission mode: no claude runs",
