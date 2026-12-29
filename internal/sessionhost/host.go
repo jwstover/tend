@@ -58,6 +58,7 @@ type Store interface {
 	StepRunTranscripts(ctx context.Context, stepRunID int64) ([]task.StepTranscript, error)
 	SessionPrompts(ctx context.Context, sessionID int64) ([]task.SessionPrompt, error)
 	AdoptStepSession(ctx context.Context, id int64) (bool, error)
+	SetStepSessionOptions(ctx context.Context, id int64, model, mode string) error
 	AddStepRunEvents(ctx context.Context, stepRunID int64, evs []workflow.StepEvent) error
 }
 

@@ -15,7 +15,8 @@ type Querier interface {
 	AddDependency(ctx context.Context, arg AddDependencyParams) error
 	AddStepRunEvent(ctx context.Context, arg AddStepRunEventParams) error
 	// A step session `claude -p` ran becomes one the daemon runs over ACP: the
-	// same Claude session, which has had a prompt and so is resumed.
+	// same Claude session, which has had a prompt and so is resumed, with the
+	// model and mode the step run has.
 	AdoptStepSession(ctx context.Context, id int64) (int64, error)
 	AdvanceSchedule(ctx context.Context, arg AdvanceScheduleParams) (int64, error)
 	AnswerSessionPermission(ctx context.Context, arg AnswerSessionPermissionParams) (int64, error)
@@ -359,6 +360,8 @@ type Querier interface {
 	// its log (usage.ParseStepLog). A total and not an increment: a daemon that
 	// restarts can come upon the same result again, and must not count it twice.
 	SetStepRunUsage(ctx context.Context, arg SetStepRunUsageParams) error
+	// What a step session with no agent running is resumed with.
+	SetStepSessionOptions(ctx context.Context, arg SetStepSessionOptionsParams) error
 	SetStepSortOrder(ctx context.Context, arg SetStepSortOrderParams) error
 	SetTaskBody(ctx context.Context, arg SetTaskBodyParams) error
 	// Replaces the body only while it is still the one the caller read, so a

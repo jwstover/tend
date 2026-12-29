@@ -11,12 +11,15 @@ import (
 )
 
 const adoptStepSession = `-- name: AdoptStepSession :execrows
-UPDATE agent_sessions SET agent = 'claude', prompted = 1
-WHERE id = ? AND agent = '' AND workflow_step_run_id IS NOT NULL AND tmux_session = '' AND host = ''
+UPDATE agent_sessions SET agent = 'claude', prompted = 1,
+    model = COALESCE((SELECT r.model FROM workflow_step_runs r WHERE r.id = agent_sessions.workflow_step_run_id), ''),
+    mode = COALESCE((SELECT r.permission_mode FROM workflow_step_runs r WHERE r.id = agent_sessions.workflow_step_run_id), '')
+WHERE agent_sessions.id = ? AND agent = '' AND workflow_step_run_id IS NOT NULL AND tmux_session = '' AND host = ''
 `
 
 // A step session `claude -p` ran becomes one the daemon runs over ACP: the
-// same Claude session, which has had a prompt and so is resumed.
+// same Claude session, which has had a prompt and so is resumed, with the
+// model and mode the step run has.
 func (q *Queries) AdoptStepSession(ctx context.Context, id int64) (int64, error) {
 	result, err := q.db.ExecContext(ctx, adoptStepSession, id)
 	if err != nil {
@@ -886,4 +889,21 @@ func (q *Queries) SetSessionPromptState(ctx context.Context, arg SetSessionPromp
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const setStepSessionOptions = `-- name: SetStepSessionOptions :exec
+UPDATE agent_sessions SET model = ?, mode = ?
+WHERE id = ? AND holder = '' AND workflow_step_run_id IS NOT NULL
+`
+
+type SetStepSessionOptionsParams struct {
+	Model string
+	Mode  string
+	ID    int64
+}
+
+// What a step session with no agent running is resumed with.
+func (q *Queries) SetStepSessionOptions(ctx context.Context, arg SetStepSessionOptionsParams) error {
+	_, err := q.db.ExecContext(ctx, setStepSessionOptions, arg.Model, arg.Mode, arg.ID)
+	return err
 }

@@ -168,6 +168,16 @@ func (s *Store) AdoptStepSession(ctx context.Context, id int64) (bool, error) {
 	return n > 0, nil
 }
 
+// SetStepSessionOptions sets the model and mode a step's session is next
+// resumed with, "" leaving the agent's own. It does nothing to a session
+// whose agent is running.
+func (s *Store) SetStepSessionOptions(ctx context.Context, id int64, model, mode string) error {
+	if err := s.q.SetStepSessionOptions(ctx, gen.SetStepSessionOptionsParams{Model: model, Mode: mode, ID: id}); err != nil {
+		return fmt.Errorf("setting the options of session %d: %w", id, err)
+	}
+	return nil
+}
+
 // HoldSession records the holder about to be started for a session that has
 // none. It reports false when the session has one.
 func (s *Store) HoldSession(ctx context.Context, id int64, holder string, status task.SessionStatus) (bool, error) {

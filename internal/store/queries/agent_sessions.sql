@@ -159,6 +159,14 @@ UPDATE session_prompts SET result = ? WHERE id = ?;
 
 -- name: AdoptStepSession :execrows
 -- A step session `claude -p` ran becomes one the daemon runs over ACP: the
--- same Claude session, which has had a prompt and so is resumed.
-UPDATE agent_sessions SET agent = 'claude', prompted = 1
-WHERE id = ? AND agent = '' AND workflow_step_run_id IS NOT NULL AND tmux_session = '' AND host = '';
+-- same Claude session, which has had a prompt and so is resumed, with the
+-- model and mode the step run has.
+UPDATE agent_sessions SET agent = 'claude', prompted = 1,
+    model = COALESCE((SELECT r.model FROM workflow_step_runs r WHERE r.id = agent_sessions.workflow_step_run_id), ''),
+    mode = COALESCE((SELECT r.permission_mode FROM workflow_step_runs r WHERE r.id = agent_sessions.workflow_step_run_id), '')
+WHERE agent_sessions.id = ? AND agent = '' AND workflow_step_run_id IS NOT NULL AND tmux_session = '' AND host = '';
+
+-- name: SetStepSessionOptions :exec
+-- What a step session with no agent running is resumed with.
+UPDATE agent_sessions SET model = ?, mode = ?
+WHERE id = ? AND holder = '' AND workflow_step_run_id IS NOT NULL;

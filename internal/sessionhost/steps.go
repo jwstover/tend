@@ -185,7 +185,7 @@ func (s Steps) resume(ctx context.Context, req runner.StepExec, agentName, reqID
 	tick := time.NewTicker(awaitTick)
 	defer tick.Stop()
 	for ctx.Err() == nil {
-		id, done, err := s.queue(bg, sess.ID, req.Prompt, reqID)
+		id, done, err := s.queue(bg, sess.ID, sr, req.Prompt, reqID)
 		if err != nil || done {
 			return sess.ID, id, err
 		}
@@ -201,7 +201,7 @@ func (s Steps) resume(ctx context.Context, req runner.StepExec, agentName, reqID
 
 // queue is one try at queuing the runner's prompt; done is false while the
 // session cannot take it.
-func (s Steps) queue(ctx context.Context, sessionID int64, text, reqID string) (id string, done bool, err error) {
+func (s Steps) queue(ctx context.Context, sessionID int64, sr workflow.StepRun, text, reqID string) (id string, done bool, err error) {
 	defer s.h.lock(sessionID)()
 	sess, err := s.h.store.GetSession(ctx, sessionID)
 	if err != nil {
@@ -222,6 +222,11 @@ func (s Steps) queue(ctx context.Context, sessionID int64, text, reqID string) (
 		}
 		s.h.attachHeld(ctx, sess)
 		return open.RequestID, true, nil
+	}
+	// An agent started for it gets what the step run says now, which a retry
+	// may have changed.
+	if err := s.h.store.SetStepSessionOptions(ctx, sessionID, sr.Model, sr.PermissionMode); err != nil {
+		return "", false, err
 	}
 	d, err := s.h.ensure(ctx, sessionID, requestKey("wf-", "", reqID))
 	if err != nil {
