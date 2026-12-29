@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +34,8 @@ const (
 	chatMaxInput = 8
 	// chatDetailLines caps what is shown of one permission request.
 	chatDetailLines = 200
+	// chatRunningLines caps the list of what is still running.
+	chatRunningLines = 3
 )
 
 // chatArmDelay is how long a permission request must have been on screen
@@ -54,12 +57,13 @@ type chatState struct {
 	perms   []task.SessionPermission
 	armedAt map[int64]time.Time // by permission id, when digits start to work
 
-	items  []api.TranscriptItem
-	follow *chatFollow
-	cache  *chatCache
-	body   []string // the rendered conversation, permission requests last
-	top    int      // first line shown, when not following
-	bottom bool     // stay at the end as the conversation grows
+	items   []api.TranscriptItem
+	follow  *chatFollow
+	cache   *chatCache
+	running []runningTask // what the agent has left running
+	body    []string      // the rendered conversation, permission requests last
+	top     int           // first line shown, when not following
+	bottom  bool          // stay at the end as the conversation grows
 
 	input     textarea.Model
 	composing bool
@@ -209,6 +213,7 @@ func (a *app) chatRender() {
 	if c.cache == nil {
 		return
 	}
+	c.running, _ = c.cache.running(c.items, c.sess.Holder)
 	body := c.cache.lines(a.styles, c.items)
 	for _, p := range c.perms {
 		if len(body) > 0 {
@@ -230,10 +235,30 @@ func (a *app) chatResize() {
 	}
 }
 
-// chatPage is how many lines of the conversation show: the body less the
-// status line and the prompt box.
+// chatPage is how many lines of the conversation show: the body less what
+// is running, the status line and the prompt box.
 func (a app) chatPage() int {
-	return max(a.bodyHeight-1-a.chat.input.Height(), 1)
+	return max(a.bodyHeight-1-len(a.runningLines())-a.chat.input.Height(), 1)
+}
+
+// runningLines lists what the agent has left running.
+func (a app) runningLines() []string {
+	s, running := a.styles, a.chat.running
+	var out []string
+	for i, t := range running {
+		if i == chatRunningLines {
+			out = append(out, "  "+s.Muted.Render(fmt.Sprintf("%s %d more running", s.Glyphs.Ellipsis, len(running)-i)))
+			break
+		}
+		name := oneLine(t.name)
+		if name == "" {
+			name = "a background task"
+		}
+		out = append(out, "  "+s.Accent.Render("▸ running  ")+
+			s.Dimmed.Render(truncTail(name, max(a.width-34, 10), s.Glyphs.Ellipsis))+
+			s.Muted.Render("  ctrl+c stops"))
+	}
+	return out
 }
 
 // chatTop is the first line shown.
@@ -257,8 +282,13 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c":
 		switch {
+		case a.chatBusy() && a.chatWorkingUnprompted():
+			// There may be no prompt to interrupt: stop what it is doing.
+			return a, tea.Batch(a.chatInterrupt(), a.chatStopRunning())
 		case a.chatBusy():
 			return a, a.chatInterrupt()
+		case len(a.chat.running) > 0:
+			return a, a.chatStopRunning()
 		case a.chat.input.Value() != "":
 			a.chat.input.Reset()
 			return a, nil
@@ -310,7 +340,7 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "X":
 		a.armSessionStop()
 	case "?":
-		a.status = flash{text: "i type · 1-9 answer · ctrl+c interrupt · X end session · ctrl+g $EDITOR · q back"}
+		a.status = flash{text: "i type · 1-9 answer · ctrl+c interrupt or stop · /exit or X end session · ctrl+g $EDITOR · q back"}
 	default:
 		if n, ok := chatOption(msg); ok {
 			return a, a.chatAnswer(n)
@@ -348,6 +378,10 @@ func (a app) chatBusy() bool {
 	return a.chat.sending && a.chat.id != 0
 }
 
+func (a app) chatWorkingUnprompted() bool {
+	return slices.ContainsFunc(a.chat.running, func(t runningTask) bool { return t.turn })
+}
+
 // --- actions ----------------------------------------------------------------
 
 func (a *app) chatSend() tea.Cmd {
@@ -356,6 +390,8 @@ func (a *app) chatSend() tea.Cmd {
 	switch {
 	case strings.TrimSpace(text) == "":
 		return nil
+	case strings.TrimSpace(text) == chatExit:
+		return a.chatExitSession()
 	case c.id == 0:
 		a.status = flash{text: "the agent is still starting — send this when it is ready", isErr: true}
 		return nil
@@ -408,6 +444,35 @@ func (a app) chatInterrupt() tea.Cmd {
 	return func() tea.Msg {
 		return chatActionMsg{gen: gen, note: "interrupted", err: sessions.Interrupt(ctx, id)}
 	}
+}
+
+func (a app) chatStopRunning() tea.Cmd {
+	gen, id, sessions, ctx := a.chat.gen, a.chat.id, a.sessions, a.ctx
+	return func() tea.Msg {
+		return chatActionMsg{gen: gen, note: "stopping what is running", err: sessions.StopBackground(ctx, id)}
+	}
+}
+
+// chatExit is tend's own command, never sent to the agent.
+const chatExit = "/exit"
+
+// chatExitSession ends the session and leaves the view, without asking: it
+// was typed out in full.
+func (a *app) chatExitSession() tea.Cmd {
+	c := &a.chat
+	if c.id == 0 {
+		a.status = flash{text: "the agent is still starting — esc, q leaves; X ends it once it is ready", isErr: true}
+		return nil
+	}
+	gen, id, ended := c.gen, c.id, c.sess.Status == task.SessionEnded
+	sessions, ctx := a.sessions, a.ctx
+	leave := a.leaveChat()
+	if ended {
+		return leave
+	}
+	return tea.Batch(leave, func() tea.Msg {
+		return chatActionMsg{gen: gen, note: "ending the session", err: sessions.Stop(ctx, id)}
+	})
 }
 
 // armSessionStop asks before ending the session in view.
@@ -518,7 +583,7 @@ func (a app) chatView() string {
 	for len(lines) < page {
 		lines = append(lines, "")
 	}
-	lines = append(lines[:page], a.chatStatusLine())
+	lines = append(append(lines[:page], a.runningLines()...), a.chatStatusLine())
 	lines = append(lines, strings.Split(c.input.View(), "\n")...)
 	for i, l := range lines {
 		lines[i] = ansi.Truncate(l, max(a.width, 1), "")
@@ -628,6 +693,8 @@ func (a app) chatHints() [][2]string {
 	switch {
 	case a.chatBusy():
 		hints = append([][2]string{{"ctrl+c", "interrupt"}}, hints...)
+	case len(a.chat.running) > 0:
+		hints = append([][2]string{{"ctrl+c", "stop command"}}, hints...)
 	case a.chat.composing:
 		hints = append(hints, [2]string{"pgup/pgdn", "scroll"})
 	}

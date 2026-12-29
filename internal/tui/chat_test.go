@@ -393,3 +393,77 @@ func TestPermissionDetailOfAnEdit(t *testing.T) {
 		t.Errorf("detail = %q, want %q", got, want)
 	}
 }
+
+// message is an other item holding a session update as the agent sent it.
+func message(id, update string) api.TranscriptItem {
+	return api.TranscriptItem{ID: id, Kind: api.TranscriptOther,
+		Data: json.RawMessage(`{"method":"session/update","params":{"update":` + update + `}}`)}
+}
+
+func spawned(id, task, kind, name string) api.TranscriptItem {
+	return message(id, `{"sessionUpdate":"async_task_spawned","asyncTaskId":"`+task+
+		`","taskType":"`+kind+`","name":"`+name+`","toolCallId":"c-`+task+`"}`)
+}
+
+func TestChatStopsWhatIsRunning(t *testing.T) {
+	m, _, _ := chatOn(t,
+		spawned("h:1", "a", "shell", "sleep 60"),
+		spawned("h:2", "b", "shell", "done already"),
+		message("h:3", `{"sessionUpdate":"async_task_state_update","asyncTaskId":"b","state":"completed"}`),
+		spawned("old:4", "c", "shell", "from an earlier agent"),
+	)
+	got := screen(m)
+	if !strings.Contains(got, "running  sleep 60") || !strings.Contains(got, "ctrl+c stops") {
+		t.Errorf("what is running is not shown:\n%s", got)
+	}
+	for _, dont := range []string{"done already", "earlier agent"} {
+		if strings.Contains(got, dont) {
+			t.Errorf("shown as running: %q\n%s", dont, got)
+		}
+	}
+	m = typeInto(t, m, "draft")
+	m = drive(t, m, ctrlC)
+	if got := testSessions.made(); !slices.Equal(got, []string{"stop background"}) {
+		t.Errorf("calls = %q", got)
+	}
+	if a := m.(app); a.chat.input.Value() != "draft" || a.mode != modeChat {
+		t.Errorf("draft %q, mode %v", a.chat.input.Value(), a.mode)
+	}
+}
+
+// An agent working of its own accord has no prompt for an interrupt to
+// reach.
+func TestChatStopsAnUnpromptedTurn(t *testing.T) {
+	m, s, sess := chatOn(t, spawned("h:1", "a", "turn", "Claude is working"))
+	m = update(t, m, s, sess.ID, task.SessionUpdate{Status: task.SessionWorking})
+	drive(t, m, ctrlC)
+	got := testSessions.made()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"interrupt", "stop background"}) {
+		t.Errorf("calls = %q", got)
+	}
+}
+
+func TestChatExit(t *testing.T) {
+	for _, status := range []task.SessionStatus{task.SessionIdle, task.SessionWorking, task.SessionEnded} {
+		t.Run(string(status), func(t *testing.T) {
+			m, s, sess := chatOn(t)
+			if status == task.SessionWorking {
+				m = ask(t, m, s, sess.ID) // with a request open too
+			}
+			m = update(t, m, s, sess.ID, task.SessionUpdate{Status: status})
+			m = typeInto(t, m, "/exit")
+			m = drive(t, m, enterKey)
+			if m.(app).mode == modeChat {
+				t.Error("still in the chat")
+			}
+			var want []string
+			if status != task.SessionEnded {
+				want = []string{"stop"}
+			}
+			if got := testSessions.made(); !slices.Equal(got, want) {
+				t.Errorf("calls = %q, want %q", got, want)
+			}
+		})
+	}
+}

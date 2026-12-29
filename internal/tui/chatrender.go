@@ -33,6 +33,7 @@ type chatCache struct {
 	width    int
 	renderer *glamour.TermRenderer
 	blocks   map[string]chatBlock
+	messages map[string]chatMessage // parsed other items
 }
 
 func newChatCache(width int) *chatCache {
@@ -42,7 +43,7 @@ func newChatCache(width int) *chatCache {
 		glamour.WithWordWrap(max(width, 10)),
 		glamour.WithPreservedNewLines(),
 	)
-	return &chatCache{width: width, renderer: r, blocks: map[string]chatBlock{}}
+	return &chatCache{width: width, renderer: r, blocks: map[string]chatBlock{}, messages: map[string]chatMessage{}}
 }
 
 // lines renders the conversation. A blank line separates blocks, except

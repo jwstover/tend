@@ -26,6 +26,7 @@ type SessionControl interface {
 	Resume(ctx context.Context, id int64) error
 	Interrupt(ctx context.Context, id int64) error
 	Stop(ctx context.Context, id int64) error
+	StopBackground(ctx context.Context, id int64) error
 	Answer(ctx context.Context, permission int64, option string) error
 	Follow(ctx context.Context, id int64, conv *transcript.Conversation, changed func()) error
 	Close() error
