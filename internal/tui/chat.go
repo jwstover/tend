@@ -346,9 +346,9 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.openChatChoice(optionMode)
 	case "M":
 		a.openChatChoice(optionModel)
-	case "i", "enter":
+	case "i", "enter", "esc":
 		return a, a.chatCompose()
-	case "q", "esc", "h":
+	case "q", "h":
 		return a, a.leaveChat()
 	case "j", "down":
 		a.chatScroll(1)
@@ -373,7 +373,7 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "X":
 		a.armSessionStop()
 	case "?":
-		a.status = flash{text: "i type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit or X end · q back"}
+		a.status = flash{text: "i/esc type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit or X end · q back"}
 	default:
 		if n, ok := chatOption(msg); ok {
 			return a, a.chatAnswer(n)
@@ -731,7 +731,7 @@ func (a app) chatHints() [][2]string {
 		if len(a.chat.perms) > 0 {
 			hints = [][2]string{{"1-9", "answer"}}
 		}
-		hints = append(hints, [][2]string{{"i", "type"}, {"j/k", "scroll"}, {"J/K", "select"}, {"o", "unfold"}, {"m", "mode"}, {"M", "model"}, {"X", "end"}, {"q", "back"}}...)
+		hints = append(hints, [][2]string{{"i/esc", "type"}, {"j/k", "scroll"}, {"J/K", "select"}, {"o", "unfold"}, {"m", "mode"}, {"M", "model"}, {"X", "end"}, {"q", "back"}}...)
 	}
 	switch {
 	case a.chatBusy():
