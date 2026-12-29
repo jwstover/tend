@@ -160,6 +160,13 @@ func (a app) stepSession(taskID, stepRunID int64) (task.Session, bool, error) {
 	if err != nil {
 		return task.Session{}, false, err
 	}
+	found, ok := pickStepSession(sessions, stepRunID)
+	return found, ok, nil
+}
+
+// pickStepSession picks a step run's session: the newest the daemon runs,
+// which has the conversation as it stands, else the newest there is.
+func pickStepSession(sessions []task.Session, stepRunID int64) (task.Session, bool) {
 	var found task.Session
 	ok := false
 	for _, sess := range sessions {
@@ -172,7 +179,7 @@ func (a app) stepSession(taskID, stepRunID int64) (task.Session, bool, error) {
 			found, ok = sess, true
 		}
 	}
-	return found, ok, nil
+	return found, ok
 }
 
 // openTakeover is the message that opens sess to be taken over. A step

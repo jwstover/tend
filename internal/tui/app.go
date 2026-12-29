@@ -506,6 +506,8 @@ type (
 		stepOutcomes map[int64][]string
 		runnerGone   bool
 		runs         []runSummary // the task's runs, for the sidebar; nil if unreadable
+		// sessions is each step run's session; nil if unreadable.
+		sessions map[int64]task.Session
 	}
 	runLogLoadedMsg struct {
 		stepRunID int64
