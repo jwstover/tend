@@ -448,6 +448,13 @@ func TestSetOptions(t *testing.T) {
 	if got := r.get(sess.ID); got.Mode != "yolo" || got.Status != api.StatusIdle {
 		t.Fatalf("session = %+v", got)
 	}
+	// The model is changed first, and stays changed when the mode is refused.
+	if err := set("large", "nonsense"); kindOf(err) != api.ErrInvalid {
+		t.Fatalf("a refused mode: %v", err)
+	}
+	if got := r.get(sess.ID); got.Model != "large" || got.Mode != "yolo" {
+		t.Fatalf("session after half a change = %+v", got)
+	}
 	r.flag("lie-mode", true)
 	if err := set("", "ask"); err == nil {
 		t.Fatal("an unconfirmed mode was accepted")

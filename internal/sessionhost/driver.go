@@ -683,6 +683,13 @@ func (d *driver) change(ctx context.Context) error {
 	if err != nil {
 		return finish(err)
 	}
+	save := func() error {
+		return d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), sess.ID, d.name(), task.SessionUpdate{
+			Offset: max(d.conv.next, d.offset),
+			Model:  d.conv.config[acp.OptionModel].CurrentValue,
+			Mode:   d.conv.config[acp.OptionMode].CurrentValue,
+		})
+	}
 	// Both are sent, so that both are confirmed again.
 	for _, option := range []struct{ suffix, id, want, have string }{
 		{":model", acp.OptionModel, c.model, sess.Model},
@@ -691,7 +698,11 @@ func (d *driver) change(ctx context.Context) error {
 		key := keyOption + c.key + option.suffix
 		if rep, ok := d.conv.reply[key]; ok {
 			if rep.err != nil {
-				// Refused: nothing changed by it.
+				// Refused: nothing changed by it, but the model may have
+				// been changed before the mode was refused.
+				if err := save(); err != nil {
+					return finish(err)
+				}
 				return finish(wire.Errorf(api.ErrInvalid, "the agent refused %s %q: %s", option.id, d.conv.sent[key], rep.err.Message))
 			}
 			if !d.conv.confirmed(key, option.id) {
@@ -706,12 +717,7 @@ func (d *driver) change(ctx context.Context) error {
 		})
 		return nil
 	}
-	u := task.SessionUpdate{
-		Offset: max(d.conv.next, d.offset),
-		Model:  d.conv.config[acp.OptionModel].CurrentValue,
-		Mode:   d.conv.config[acp.OptionMode].CurrentValue,
-	}
-	return finish(d.h.store.ApplySessionUpdate(context.WithoutCancel(ctx), sess.ID, d.name(), u))
+	return finish(save())
 }
 
 // close ends a session asked to stop, or lets go of an idle one.
