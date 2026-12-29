@@ -88,6 +88,11 @@ func permissionRecord(ctx context.Context, s txStore, p task.SessionPermission) 
 		SessionID: api.SessionID(idText(sess.ID)), Title: p.Title, Detail: p.Detail,
 		Options: []api.ApprovalOption{}, CreatedAt: p.CreatedAt, Answer: answerRecord(p),
 	}
+	if sess.StepRunID != nil {
+		if sr, err := s.GetStepRun(ctx, *sess.StepRunID); err == nil {
+			out.RunID = api.RunID(idText(sr.RunID))
+		}
+	}
 	for _, o := range p.Options {
 		out.Options = append(out.Options, api.ApprovalOption{ID: o.ID, Label: o.Label})
 	}

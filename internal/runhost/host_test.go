@@ -1,9 +1,9 @@
 package runhost_test
 
 // The daemon's workflow side as a real process: this test binary started
-// again with envDB set, and a shell script standing in for claude that
-// records every invocation, so that a step done twice shows even when it
-// stays on one step run row. Every case runs with systemd scopes, where
+// again with envDB set, with real holders and a fake agent standing in for
+// claude that records every turn, so that a step done twice shows even when
+// it stays on one step run row. Every case runs with systemd scopes, where
 // there are any, and without.
 
 import (
@@ -21,11 +21,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jwstover/tend/internal/acpagent"
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/daemon"
 	"github.com/jwstover/tend/internal/daemonclient"
+	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/runhost"
 	"github.com/jwstover/tend/internal/runner"
+	"github.com/jwstover/tend/internal/sessionhost"
 	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/unit"
 	"github.com/jwstover/tend/internal/wire"
@@ -35,6 +38,19 @@ import (
 const envDB = "TEND_TEST_RUNHOST_DB"
 
 func TestMain(m *testing.M) {
+	// A holder and its agent inherit the daemon's environment, so their
+	// arguments are looked at first.
+	if len(os.Args) > 2 && os.Args[1] == "hold" {
+		if err := holder.Run(os.Args[2]); err != nil {
+			slog.Error("holder", "err", err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) > 1 && os.Args[1] == roleAgent {
+		runFakeAgent()
+		os.Exit(0)
+	}
 	if db := os.Getenv(envDB); db != "" {
 		if err := serve(db); err != nil {
 			slog.Error("daemon", "err", err)
@@ -45,11 +61,17 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// serve is the daemon as cmd/tend wires it, with the fake agent.
 func serve(db string) error {
-	steps := &runner.ProcExec{}
-	host := runhost.New(steps, slog.New(slog.NewTextHandler(os.Stderr, nil)))
-	return daemon.Run(context.Background(), host.Options(daemon.Options{
-		DBPath: db, Version: "test", PollInterval: 30 * time.Millisecond,
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	legacy := &runner.ProcExec{}
+	sessions := sessionhost.New(sessionhost.Config{
+		Agents: map[string]acpagent.Agent{"claude": fakeClaude{}}, Logger: log, Legacy: legacy,
+		Telemetry: true, Tick: 50 * time.Millisecond, StopTimeout: 5 * time.Second,
+	})
+	host := runhost.New(sessions.Steps(), log)
+	return daemon.Run(context.Background(), sessions.Options(host.Options(daemon.Options{
+		DBPath: db, Version: "test", PollInterval: 30 * time.Millisecond, Logger: log,
 		Open: func(ctx context.Context, path string) (daemon.Database, error) {
 			s, err := store.Open(ctx, path)
 			if err != nil {
@@ -59,45 +81,24 @@ func serve(db string) error {
 			if err != nil {
 				return daemon.Database{}, err
 			}
-			steps.DBPath = path
+			legacy.DBPath = path
+			m, err := holder.NewManager(path, log)
+			if err != nil {
+				return daemon.Database{}, err
+			}
+			found, err := m.Recover(ctx)
+			if err != nil {
+				return daemon.Database{}, err
+			}
+			sessions.Attach(s, path, m, found)
 			host.Attach(s)
 			return daemon.Database{Changes: w, Requests: s, Close: func() error {
+				sessions.Close()
 				return errors.Join(w.Close(), s.Close())
 			}}, nil
 		},
-	}))
+	})))
 }
-
-// fakeClaude records "start|resume <session> <prompt>" on the way in and
-// "end <session>" on the way out. A prompt may ask it to sleep (SLEEP=n)
-// or to fail on its first turn (FAIL). Like claude, it cannot resume a
-// session that was never started.
-const fakeClaude = `#!/bin/sh
-mode=start; sid=
-while [ $# -gt 1 ]; do
-  case "$1" in
-    --session-id) sid=$2; shift ;;
-    --resume) sid=$2; mode=resume; shift ;;
-  esac
-  shift
-done
-prompt=$(printf '%s' "$1" | head -1)
-mkdir -p "$FAKE_CALLS.sessions"
-if [ "$mode" = resume ] && [ ! -e "$FAKE_CALLS.sessions/$sid" ]; then
-  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"startup_failure_reason":"resume_target_not_found"}'
-  exit 1
-fi
-: > "$FAKE_CALLS.sessions/$sid"
-echo "$OTEL_EXPORTER_OTLP_LOGS_ENDPOINT" >> "$FAKE_CALLS.otel"
-echo "$mode $sid $prompt" >> "$FAKE_CALLS"
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"working"}]}}'
-n=$(printf '%s' "$prompt" | sed -n 's/.*SLEEP=\([0-9]*\).*/\1/p')
-[ -n "$n" ] && sleep "$n"
-echo "end $sid" >> "$FAKE_CALLS"
-err=false
-case "$mode $prompt" in start*FAIL*) err=true ;; esac
-echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":$err,\"result\":\"ok\",\"session_id\":\"$sid\",\"usage\":{\"input_tokens\":1,\"output_tokens\":10}}"
-`
 
 type env struct {
 	t      *testing.T
@@ -130,18 +131,10 @@ func each(t *testing.T, fn func(t *testing.T, e *env)) {
 func newEnv(t *testing.T, scoped bool) *env {
 	t.Helper()
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	if err := os.MkdirAll(bin, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(fakeClaude), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	e := &env{
 		t: t, ctx: context.Background(), scoped: scoped,
 		db: filepath.Join(dir, "tend.db"), calls: filepath.Join(dir, "calls"), log: filepath.Join(dir, "daemon.log"),
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("FAKE_CALLS", e.calls)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
 	// Run ids here collide with real ones, so never the real tmux server.
@@ -161,8 +154,11 @@ func newEnv(t *testing.T, scoped bool) *env {
 		}
 		e.runs.Close()
 		e.kill()
-		for _, l := range (&runner.ProcExec{DBPath: e.db}).Leftovers() {
-			(&runner.ProcExec{DBPath: e.db}).Stop(l.LogPath)
+		if m, err := holder.NewManager(e.db, nil); err == nil {
+			found, _ := m.Find()
+			for _, h := range found {
+				_ = h.Remove(context.Background())
+			}
 		}
 		s.Close()
 	})
@@ -334,13 +330,20 @@ func (e *env) want(invocations ...string) {
 	}
 }
 
-// wantUsage checks that every step run's tokens cover each result in its log
-// once, however many daemons saw it.
+// wantUsage checks that every step run's tokens cover each result in its
+// conversations once, however many daemons saw it.
 func (e *env) wantUsage(id int64) {
 	e.t.Helper()
 	for _, sr := range e.stepRuns(id) {
-		b, _ := os.ReadFile(sr.LogPath)
-		n := int64(strings.Count(string(b), `"input_tokens":1,`))
+		transcripts, err := e.s.StepRunTranscripts(e.ctx, sr.ID)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		n := int64(0)
+		for _, tr := range transcripts {
+			b, _ := os.ReadFile(tr.Path)
+			n += int64(strings.Count(string(b), `"input_tokens":1,`))
+		}
 		if sr.Usage.Input != n || sr.Usage.Output != 10*n {
 			e.t.Errorf("step run %d: usage = %+v after %d results", sr.ID, sr.Usage, n)
 		}
@@ -360,14 +363,20 @@ var (
 	stepB = [2]string{"b", "B"}
 )
 
-// resumed is what follows a step interrupted by a daemon's death: nothing
-// where its scope carried on, and a resume of its session where not.
-func (e *env) resumed(before, after []string) []string {
-	out := append([]string(nil), before...)
-	if !e.scoped {
-		out = append(out, "resume The")
+// working is the sessions with a prompt the agent has not answered.
+func (e *env) working() int {
+	e.t.Helper()
+	held, err := e.s.HeldSessions(e.ctx)
+	if err != nil {
+		e.t.Fatal(err)
 	}
-	return append(out, after...)
+	n := 0
+	for _, sess := range held {
+		if _, open, err := e.s.OpenPrompt(e.ctx, sess.ID); err == nil && open {
+			n++
+		}
+	}
+	return n
 }
 
 // Steps the daemon runs report to its telemetry receiver, whatever the
@@ -404,16 +413,13 @@ func TestKillDuringStep(t *testing.T) {
 		e.kill()
 		e.start()
 		e.state(id, workflow.RunDone)
-		e.want(e.resumed([]string{"start A"}, []string{"start B"})...)
+		e.want("start A", "start B")
 		e.wantStepRuns(id, 2)
 	})
 }
 
 func TestStepFinishesWhileDaemonIsDown(t *testing.T) {
 	each(t, func(t *testing.T, e *env) {
-		if !e.scoped {
-			t.Skip("without a scope the orphan is stopped by the next daemon")
-		}
 		e.start()
 		id := e.run([2]string{"a", "A SLEEP=1"}, stepB)
 		e.called(1)
@@ -471,7 +477,7 @@ func TestNextStepWaitsForAProcessThatAlreadyHandedOff(t *testing.T) {
 		for _, l := range e.lines() {
 			order = append(order, strings.Fields(l)[0])
 		}
-		if want := "start end start end"; e.scoped && strings.Join(order, " ") != want {
+		if want := "start end start end"; strings.Join(order, " ") != want {
 			t.Errorf("order = %v, want B to start after A ended", order)
 		}
 	})
@@ -518,8 +524,8 @@ func TestPauseResumeAndCancel(t *testing.T) {
 			driving, err := e.runs.Driving(e.ctx, id)
 			return err == nil && !driving
 		})
-		if left := (&runner.ProcExec{DBPath: e.db}).Leftovers(); len(left) != 0 {
-			t.Errorf("still running after a pause: %+v", left)
+		if n := e.working(); n != 0 {
+			t.Errorf("%d still working after a pause", n)
 		}
 		if err := e.runs.Resume(e.ctx, id, false); err != nil {
 			t.Fatal(err)
@@ -544,9 +550,7 @@ func TestPauseThenKillThenCancel(t *testing.T) {
 			t.Fatal(err)
 		}
 		e.start()
-		e.wait("the leftover to be stopped", func() bool {
-			return len((&runner.ProcExec{DBPath: e.db}).Leftovers()) == 0
-		})
+		e.wait("the leftover to be stopped", func() bool { return e.working() == 0 })
 		if got := e.get(id).State; got != workflow.RunPaused {
 			t.Errorf("state = %s, want paused", got)
 		}
@@ -569,7 +573,7 @@ func TestStopMidStepKeepsTheStep(t *testing.T) {
 		}
 		e.start()
 		e.state(id, workflow.RunDone)
-		e.want(e.resumed([]string{"start A"}, []string{"start B"})...)
+		e.want("start A", "start B")
 		e.wantStepRuns(id, 2)
 	})
 }
@@ -592,15 +596,13 @@ func TestRandomKillsRunNoStepTwice(t *testing.T) {
 		for _, inv := range e.invocations() {
 			if mode, prompt, _ := strings.Cut(inv, " "); mode == "start" {
 				starts[prompt]++
-			} else if e.scoped {
-				// A scope carries on, so a resume means a lost process.
+			} else {
+				// A holder carries on, so a resume means a lost agent.
 				t.Errorf("a step was resumed: %v", e.invocations())
 			}
 		}
 		for _, step := range []string{"A", "B", "C", "D"} {
-			// Without a scope a process killed before it wrote anything
-			// is started over, which is still one result per step.
-			if n := starts[step]; n != 1 && (e.scoped || n == 0) {
+			if n := starts[step]; n != 1 {
 				t.Errorf("step %s was started %d times: %v", step, n, e.invocations())
 			}
 		}

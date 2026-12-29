@@ -21,6 +21,7 @@ import (
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/daemon"
 	"github.com/jwstover/tend/internal/runner"
+	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -36,10 +37,12 @@ type Store interface {
 }
 
 // Exec runs steps in processes that can outlive the daemon.
-// runner.ProcExec is the one used.
+// sessionhost.Steps is the one used.
 type Exec interface {
 	runner.Exec
 	runner.Recoverer
+	runner.Releaser
+	runner.Accountant
 	Stop(logPath string)
 	Leftovers() []runner.Leftover
 }
@@ -276,7 +279,7 @@ func (h *Host) drive(base context.Context, runID int64, takeover bool) {
 			h.mu.Unlock()
 			h.signalExited()
 		}()
-		r := &runner.Runner{Store: h.store, Exec: tracked{h}, Log: log, Wake: d.wake, KeepPaused: true, Telemetry: true}
+		r := &runner.Runner{Store: h.store, Exec: tracked{h}, Log: log, Wake: d.wake, KeepPaused: true}
 		err = r.Run(base, runID, takeover)
 		if err != nil && base.Err() == nil {
 			h.log.Info("a run stopped", "run", runID, "err", err)
@@ -324,6 +327,14 @@ func (t tracked) Recover(ctx context.Context, req runner.StepExec) (runner.Recov
 	t.mark(req.StepRun.ID, 1)
 	defer t.mark(req.StepRun.ID, -1)
 	return t.h.exec.Recover(ctx, req)
+}
+
+func (t tracked) Release(ctx context.Context, sr workflow.StepRun) error {
+	return t.h.exec.Release(ctx, sr)
+}
+
+func (t tracked) Usage(ctx context.Context, sr workflow.StepRun) (usage.Tokens, error) {
+	return t.h.exec.Usage(ctx, sr)
 }
 
 // publish sends run.changed and approval.changed for what differs from

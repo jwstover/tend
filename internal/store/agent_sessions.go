@@ -496,7 +496,7 @@ func promptToDomain(r gen.SessionPrompt) task.SessionPrompt {
 	}
 	return task.SessionPrompt{
 		Result: result,
-		ID: r.ID, SessionID: r.SessionID, DeviceID: r.DeviceID, RequestID: r.RequestID,
+		ID:     r.ID, SessionID: r.SessionID, DeviceID: r.DeviceID, RequestID: r.RequestID,
 		Text: r.Body, State: task.PromptState(r.State), Cancel: r.Cancel != 0,
 	}
 }

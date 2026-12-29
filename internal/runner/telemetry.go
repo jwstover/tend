@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"context"
 	"strconv"
 
 	"github.com/jwstover/tend/internal/telemetry"
@@ -9,27 +8,10 @@ import (
 	"github.com/jwstover/tend/internal/workflow"
 )
 
-// sink is the receiver's Sink: it stores one export's events against the
-// step run named in the URL. An error is logged and returned, so the
-// receiver answers 500 and the exporter may retry.
-func (r *Runner) sink(runID int64) telemetry.Sink {
-	return func(stepRunID int64, evs []telemetry.Event) error {
-		out := make([]workflow.StepEvent, 0, len(evs))
-		for _, ev := range evs {
-			out = append(out, stepEvent(stepRunID, ev))
-		}
-		if err := r.Store.AddStepRunEvents(context.Background(), stepRunID, out); err != nil {
-			r.logf("run %d: telemetry for step run %d dropped: %v", runID, stepRunID, err)
-			return err
-		}
-		return nil
-	}
-}
-
-// stepEvent maps a decoded OTLP event onto the domain type, promoting the
+// StepEvent maps a decoded OTLP event onto the domain type, promoting the
 // attributes tend queries on and keeping every raw one. Numbers are parsed
 // leniently: an attribute that is not one reads as 0.
-func stepEvent(stepRunID int64, ev telemetry.Event) workflow.StepEvent {
+func StepEvent(stepRunID int64, ev telemetry.Event) workflow.StepEvent {
 	a := ev.Attributes
 	first := func(keys ...string) string {
 		for _, k := range keys {

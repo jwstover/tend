@@ -24,6 +24,8 @@ import (
 	"github.com/jwstover/tend/internal/api"
 	"github.com/jwstover/tend/internal/holder"
 	"github.com/jwstover/tend/internal/task"
+	"github.com/jwstover/tend/internal/telemetry"
+	"github.com/jwstover/tend/internal/workflow"
 )
 
 // Store is what the host asks of the database. *store.Store is the one
@@ -49,6 +51,14 @@ type Store interface {
 	CommitTranscript(ctx context.Context, t task.HolderTranscript) (bool, error)
 	PromptDevice(ctx context.Context, sessionID, promptID int64) (string, error)
 	SweepTranscripts(ctx context.Context) error
+
+	// For the sessions of workflow steps.
+	GetStep(ctx context.Context, id int64) (workflow.Step, error)
+	StepRunSessions(ctx context.Context, stepRunID int64) ([]task.Session, error)
+	StepRunTranscripts(ctx context.Context, stepRunID int64) ([]task.StepTranscript, error)
+	SessionPrompts(ctx context.Context, sessionID int64) ([]task.SessionPrompt, error)
+	AdoptStepSession(ctx context.Context, id int64) (bool, error)
+	AddStepRunEvents(ctx context.Context, stepRunID int64, evs []workflow.StepEvent) error
 }
 
 // txStore is what a Write action writes through, and what records are read
@@ -64,6 +74,8 @@ type txStore interface {
 	GetPermission(ctx context.Context, id int64) (task.SessionPermission, error)
 	OpenPermissions(ctx context.Context, sessionID int64) ([]task.SessionPermission, error)
 	AnswerPermission(ctx context.Context, id int64, option, deviceID string) (bool, error)
+	GetRun(ctx context.Context, id int64) (workflow.Run, error)
+	GetStepRun(ctx context.Context, id int64) (workflow.StepRun, error)
 }
 
 // Holders starts and finds holders. *holder.Manager is the one used.
@@ -112,6 +124,14 @@ type Host struct {
 	files    map[int64]*sync.Mutex        // by session: who writes its transcript
 	partials map[int64]api.TranscriptItem // by session: the message being written
 
+	notify func(ctx context.Context, taskID int64, asked string)
+	// telemetry receives what steps' agents export, when wanted; rcv is it,
+	// once started.
+	telemetry bool
+	rcv       *telemetry.Receiver
+	// legacy deals with steps `claude -p` left running.
+	legacy Legacy
+
 	sentSessions    map[int64]string // Work's own
 	sentPermissions map[int64]string
 }
@@ -127,6 +147,12 @@ type Config struct {
 	AnswerTimeout, StopTimeout time.Duration
 	// Tick is how often a driver looks for what has fallen due.
 	Tick time.Duration
+	// Notify tells the user a workflow step is waiting for a permission.
+	Notify func(ctx context.Context, taskID int64, asked string)
+	// Telemetry has steps' agents export OpenTelemetry to the host.
+	Telemetry bool
+	// Legacy deals with what `claude -p` left running; nil for none.
+	Legacy Legacy
 }
 
 // New builds a host.
@@ -136,7 +162,7 @@ func New(c Config) *Host {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &Host{
-		agents: c.Agents, log: c.Logger,
+		agents: c.Agents, log: c.Logger, notify: c.Notify, telemetry: c.Telemetry, legacy: c.Legacy,
 		idleAfter: c.IdleAfter, recapTimeout: c.RecapTimeout, tick: c.Tick,
 		answerTimeout: c.AnswerTimeout, stopTimeout: c.StopTimeout,
 		ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1),
@@ -174,6 +200,7 @@ func (h *Host) Attach(s Store, dbPath string, holders Holders, found []*holder.H
 func (h *Host) Close() {
 	h.cancel()
 	h.wg.Wait()
+	h.closeReceiver()
 }
 
 // tendMCP is this program as the MCP server of a task.
@@ -197,6 +224,10 @@ func tendMCP(dbPath string) func(int64) acp.MCPServer {
 // setupParams are what a session is made or resumed with.
 func (h *Host) setupParams(ctx context.Context, s setup) acp.Setup {
 	out := acp.Setup{Cwd: s.cwd, MCPServers: []acp.MCPServer{h.mcp(s.taskID)}, Meta: s.agent.Meta()}
+	if s.step != nil {
+		stepParams(&out, s)
+		return out
+	}
 	// The brief is a convenience, never a condition of the session.
 	if brief, err := h.store.SessionBrief(ctx, s.taskID); err == nil {
 		out.System = acp.Append(task.SessionSystemPrompt(brief))

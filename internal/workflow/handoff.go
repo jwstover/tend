@@ -49,6 +49,8 @@ type HandoffContext struct {
 	Step      string
 	Iteration int64
 	Outcomes  []string
+	// Agent is the step's agent; "" for claude.
+	Agent string
 }
 
 // StepSystemPrompt is the block the runner appends to claude's system
@@ -65,17 +67,25 @@ func StepSystemPrompt(h HandoffContext) string {
 		outcomes = []string{OutcomeDone}
 	}
 	var sb strings.Builder
+	finish, get, link, hint := FinishStepTool, GetWorkflowStepTool, LinkBranchTool, deferredToolsHint
+	if AgentOrDefault(h.Agent) != AgentClaude {
+		// Only claude names a server's tools mcp__<server>__<tool>.
+		finish, get, link = "`finish_step` of the `tend` MCP server", "`get_workflow_step`", "`link_branch`"
+		hint = ""
+	}
 	fmt.Fprintf(&sb, "You are executing step %q of the tend workflow %q (iteration %s) as a headless session driven by tend's workflow runner.\n\n",
 		h.Step, h.Workflow, strconv.FormatInt(h.Iteration, 10))
 	fmt.Fprintf(&sb, "The run cannot continue until you call the MCP tool %s with `outcome` set to one of: %s. ",
-		FinishStepTool, quoteAll(outcomes))
+		finish, quoteAll(outcomes))
 	sb.WriteString("Pass what the next step should receive as `deliverable` (a PR link, a summary, a review verdict with its reasons). ")
-	fmt.Fprintf(&sb, "Call %s first if you need this step's input, feedback, or outcomes.\n\n", GetWorkflowStepTool)
-	sb.WriteString(deferredToolsHint)
-	sb.WriteString("\n\n")
-	fmt.Fprintf(&sb, "%s does not end your session; call it once, when the work is done, then finish your turn normally. ", FinishStepTool)
+	fmt.Fprintf(&sb, "Call %s first if you need this step's input, feedback, or outcomes.\n\n", get)
+	if hint != "" {
+		sb.WriteString(hint)
+		sb.WriteString("\n\n")
+	}
+	fmt.Fprintf(&sb, "%s does not end your session; call it once, when the work is done, then finish your turn normally. ", finish)
 	sb.WriteString("Do not skip it, and do not substitute a shell command or a message for it: a step that exits without calling it is treated as not having done its job.\n\n")
-	sb.WriteString(branchLinkRule(h.TaskID))
+	sb.WriteString(branchLinkRule(link, h.TaskID))
 	sb.WriteString("\n\n")
 	sb.WriteString(dbWriteRule)
 	return sb.String()
@@ -83,9 +93,9 @@ func StepSystemPrompt(h HandoffContext) string {
 
 // branchLinkRule asks a step to record the branches it creates and to mark
 // its commits with the task's id, so the diff views can find the work.
-func branchLinkRule(taskID int64) string {
+func branchLinkRule(tool string, taskID int64) string {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "When you create a git branch (or a GitButler branch with `but branch new`) for this task's work, call %s with its name. ", LinkBranchTool)
+	fmt.Fprintf(&sb, "When you create a git branch (or a GitButler branch with `but branch new`) for this task's work, call %s with its name. ", tool)
 	if taskID != 0 {
 		fmt.Fprintf(&sb, "End the commit messages for this task's work with a `Tend-Task: %d` trailer.", taskID)
 	}

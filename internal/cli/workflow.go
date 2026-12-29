@@ -6,12 +6,10 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -24,8 +22,8 @@ import (
 )
 
 // WorkflowStore is the slice of the persistence layer `tend workflow`
-// needs: the runner's own slice (the hidden `run` subcommand is the
-// runner) plus what the scriptable commands read and write. Its own
+// needs: the runner's own slice plus what the scriptable commands read and
+// write. Its own
 // factory for the same reason MCPStoreFactory is: a different method set
 // than the rest of the command tree.
 type WorkflowStore interface {
@@ -101,7 +99,6 @@ func newWorkflowCmd(open openWorkflowStore, dbPath func() string) *cobra.Command
 		newWorkflowRetryCmd(open, dbPath),
 		newWorkflowCancelCmd(open, dbPath),
 		newWorkflowLogsCmd(open, dbPath),
-		newWorkflowRunCmd(open),
 	)
 	return root
 }
@@ -745,44 +742,6 @@ func newWorkflowCancelCmd(open openWorkflowStore, dbPath func() string) *cobra.C
 
 // --- run / resume ---------------------------------------------------------
 
-// newWorkflowRunCmd is the runner the releases before the daemon hosted in
-// tmux, one per run. Nothing starts it now. It drives a run to a terminal
-// state (or a pause) and exits; its progress goes to stdout and to
-// runner.log. SIGINT, SIGTERM and SIGHUP (what `tmux kill-session`
-// delivers) cancel its context, which SIGTERMs the step's claude.
-func newWorkflowRunCmd(open openWorkflowStore) *cobra.Command {
-	var takeover bool
-	cmd := &cobra.Command{
-		Use:    "run <run-id>",
-		Short:  "Drive one workflow run outside the daemon",
-		Hidden: true,
-		Args:   cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			runID, err := parseRunID(args[0])
-			if err != nil {
-				return err
-			}
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-			defer stop()
-
-			s, err := open(ctx)
-			if err != nil {
-				return err
-			}
-			defer s.Close()
-
-			log, closeLog := runnerLog(runID, cmd.OutOrStdout())
-			defer closeLog()
-			dbPath, _ := cmd.Flags().GetString("db")
-			r := &runner.Runner{Store: s, Exec: runner.ClaudeExec{DBPath: dbPath}, Log: log, Telemetry: true}
-			return r.Run(ctx, runID, takeover)
-		},
-	}
-	cmd.Flags().BoolVar(&takeover, "takeover", false,
-		"re-enter a run left running or waiting by a runner that died")
-	return cmd
-}
-
 // newWorkflowResumeCmd sends a paused run on, or hands the daemon one left
 // by a tmux runner that died. A run that has ended, or whose runner is
 // still alive, is refused with a message saying which.
@@ -919,31 +878,4 @@ func indent(s, prefix string) string {
 		lines[i] = prefix + l
 	}
 	return strings.Join(lines, "\n")
-}
-
-// runnerLog tees the runner's progress to stdout and runner.log. A log
-// file that cannot be opened just means stdout only; a stdout that is
-// gone -- the tmux pane closed under a killed runner -- must not stop
-// the file from being written, so write errors are ignored on both.
-func runnerLog(runID int64, stdout io.Writer) (io.Writer, func()) {
-	writers := []io.Writer{quietWriter{stdout}}
-	closeLog := func() {}
-	if path, err := agent.RunnerLogPath(runID); err == nil {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
-			if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-				writers = append(writers, quietWriter{f})
-				closeLog = func() { f.Close() }
-			}
-		}
-	}
-	return io.MultiWriter(writers...), closeLog
-}
-
-// quietWriter swallows write errors so one dead sink cannot silence the
-// others in an io.MultiWriter.
-type quietWriter struct{ w io.Writer }
-
-func (q quietWriter) Write(p []byte) (int, error) {
-	_, _ = q.w.Write(p)
-	return len(p), nil
 }

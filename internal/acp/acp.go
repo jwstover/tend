@@ -26,6 +26,7 @@ const (
 	MethodUpdate        = "session/update"
 	MethodAuthStatus    = "auth/status_update"
 	MethodCancelRequest = "$/cancel_request"
+	MethodSDKMessage    = "_claude/sdkMessage"
 
 	// MethodStopTask stops work an agent left running (AIR's asyncTasks
 	// extension, which both adapters have).
@@ -273,6 +274,7 @@ type UpdateParams struct {
 // The session updates tend reads.
 const (
 	UpdateMessageChunk = "agent_message_chunk"
+	UpdateToolCall     = "tool_call"
 	UpdateMode         = "current_mode_update"
 	UpdateConfig       = "config_option_update"
 	UpdateTaskSpawned  = "async_task_spawned"
@@ -314,6 +316,12 @@ type PermissionParams struct {
 		Name     string `json:"name"`
 		Kind     string `json:"kind"`
 	} `json:"options"`
+}
+
+// SDKMessageParams carry one of the messages of claude's own stream, which
+// its adapter sends on when a session asks for it.
+type SDKMessageParams struct {
+	Message json.RawMessage `json:"message"`
 }
 
 // CancelRequestParams withdraw a request the agent made.

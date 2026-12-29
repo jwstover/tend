@@ -1,9 +1,9 @@
 package runner
 
-// The daemon's Exec (tend task #329). A step's claude writes straight to
-// its log file and, where there is systemd, runs in a scope of its own, so
-// it outlives the daemon. What a later daemon needs to find it again is in
-// a small record beside the log, written before claude starts.
+// Steps used to be run as `claude -p` (tend task #329), each writing to its
+// log file, where there is systemd in a scope of its own, with a small record
+// beside the log. A daemon that replaces one of those finds here what it left
+// running, and waits for it or stops it. Nothing starts such a step now.
 
 import (
 	"bytes"
@@ -37,11 +37,10 @@ const (
 	stopGrace = 5 * time.Second
 	// recoverPoll is how often an adopted process is looked for.
 	recoverPoll = 300 * time.Millisecond
-	stderrTail  = 8 * 1024
 )
 
-// ProcExec runs steps as processes that can outlive their runner. DBPath
-// is the database the steps' MCP server and hooks are given.
+// ProcExec deals with the step processes an earlier tend started for the
+// database at DBPath.
 type ProcExec struct {
 	DBPath string
 }
@@ -65,15 +64,8 @@ type attempt struct {
 	Temps []string `json:"temps,omitempty"`
 }
 
-// Check reports whether claude is on $PATH.
-func (ProcExec) Check() error { return agent.CheckInstalled() }
-
 func recordPath(logPath string) string {
 	return strings.TrimSuffix(logPath, filepath.Ext(logPath)) + recordSuffix
-}
-
-func stderrPath(logPath string) string {
-	return strings.TrimSuffix(logPath, filepath.Ext(logPath)) + ".stderr"
 }
 
 func writeAttempt(logPath string, a attempt) error {
@@ -98,118 +90,6 @@ func readAttempt(path string) (attempt, bool) {
 		return attempt{}, false
 	}
 	return a, true
-}
-
-// stepEnv is the environment a step's claude gets: the daemon's own, less
-// what marks it as inside another claude session or a tmux pane, plus the
-// database, so a `tend` the agent runs reaches the same one.
-func stepEnv(env []string, dbPath string) []string {
-	drop := map[string]bool{
-		"CLAUDECODE": true, "CLAUDE_CODE_ENTRYPOINT": true, "CLAUDE_CODE_SESSION_ID": true,
-		"CLAUDE_CODE_CHILD_SESSION": true, "TMUX": true, "TMUX_PANE": true, "TEND_DB": true,
-	}
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		name, _, _ := strings.Cut(kv, "=")
-		if !drop[name] {
-			out = append(out, kv)
-		}
-	}
-	return append(out, "TEND_DB="+dbPath)
-}
-
-// Run starts one attempt and waits for it.
-func (e ProcExec) Run(ctx context.Context, req StepExec) (agent.HeadlessResult, error) {
-	var none agent.HeadlessResult
-	logPath := req.StepRun.LogPath
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return none, fmt.Errorf("creating step log dir: %w", err)
-	}
-	log, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return none, fmt.Errorf("opening step log: %w", err)
-	}
-	defer log.Close()
-	info, err := log.Stat()
-	if err != nil {
-		return none, fmt.Errorf("reading step log: %w", err)
-	}
-	stderr, err := os.OpenFile(stderrPath(logPath), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return none, fmt.Errorf("opening step stderr: %w", err)
-	}
-	defer stderr.Close()
-
-	// Temp files, not deferred away: they have to outlive a daemon that
-	// leaves the step running.
-	mcpPath, _, _ := agent.WriteMCPConfig(req.TaskID, req.StepRun.ID, e.DBPath)
-	hooksPath, _, _ := agent.WriteHookSettings(e.DBPath)
-	a := attempt{
-		DB: e.DBPath, RunID: req.Run.ID, StepRunID: req.StepRun.ID, Session: req.StepRun.SessionExternalID,
-		Nudged: req.Nudged, Offset: info.Size(), Live: true, Temps: []string{mcpPath, hooksPath},
-	}
-
-	opts := agent.LaunchOpts{
-		Prompt: req.Prompt, Model: req.StepRun.Model, PermissionMode: req.StepRun.PermissionMode,
-		AdvisorModel: req.StepRun.AdvisorModel, AppendSystemPrompt: req.StepRun.SystemPrompt,
-	}
-	build := agent.HeadlessCmd
-	if req.Resume {
-		build = agent.HeadlessResumeCmd
-	}
-	// Not ctx: stopping the process is stop's job, and a detaching daemon
-	// must not have exec kill it.
-	c := build(context.Background(), req.Run.Cwd, req.StepRun.SessionExternalID, mcpPath, hooksPath, opts)
-	c.Env = append(stepEnv(os.Environ(), e.DBPath), req.Telemetry.Env()...)
-	if unit.Available() {
-		a.Unit = unit.Name(fmt.Sprintf("step-%s-%d", unit.Key(e.DBPath), req.StepRun.ID))
-		if c, err = unit.Wrap(c, a.Unit); err != nil {
-			return none, err
-		}
-	}
-	c.Stdout, c.Stderr = log, stderr
-	if err := writeAttempt(logPath, a); err != nil {
-		return none, err
-	}
-	if err := ctx.Err(); err != nil {
-		return none, err
-	}
-	if err := c.Start(); err != nil {
-		e.settleAttempt(logPath, a)
-		return none, fmt.Errorf("headless step: %w", err)
-	}
-	a.PID, a.Start = c.Process.Pid, processStart(c.Process.Pid)
-	if err := writeAttempt(logPath, a); err != nil {
-		stopAttempt(a)
-		_ = c.Wait()
-		return none, err
-	}
-
-	done := make(chan error, 1)
-	go func() { done <- c.Wait() }()
-	var runErr error
-	select {
-	case runErr = <-done:
-	case <-ctx.Done():
-		if errors.Is(context.Cause(ctx), ErrDetach) && a.Unit != "" {
-			return none, ctx.Err()
-		}
-		stopAttempt(a)
-		runErr = <-done
-	}
-	e.settleAttempt(logPath, a)
-
-	res, _ := loggedResult(logPath, a.Offset)
-	switch {
-	case runErr == nil:
-		return res, nil
-	case signalled(c):
-		return res, fmt.Errorf("headless step: %w", agent.ErrKilled)
-	}
-	if msg := tail(stderrPath(logPath)); msg != "" {
-		return res, fmt.Errorf("headless step: %w: %s", runErr, msg)
-	}
-	return res, fmt.Errorf("headless step: %w", runErr)
 }
 
 // settleAttempt marks the attempt's process over. The record stays: its
@@ -395,24 +275,4 @@ func processStart(pid int) string {
 		return ""
 	}
 	return strings.TrimSpace(start)
-}
-
-func signalled(c *exec.Cmd) bool {
-	if c.ProcessState == nil {
-		return false
-	}
-	ws, ok := c.ProcessState.Sys().(syscall.WaitStatus)
-	return ok && ws.Signaled() && (ws.Signal() == syscall.SIGTERM || ws.Signal() == syscall.SIGKILL)
-}
-
-// tail is the end of the file at path, trimmed, "" when unreadable.
-func tail(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	if len(b) > stderrTail {
-		b = b[len(b)-stderrTail:]
-	}
-	return strings.TrimSpace(string(b))
 }
