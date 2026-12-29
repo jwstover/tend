@@ -8,6 +8,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -36,6 +37,8 @@ type chatPreview struct {
 	// answered says something has arrived, and failed that the stream could
 	// not be read.
 	answered, failed bool
+	// whole reads from the start: the end had nothing to show.
+	whole bool
 }
 
 type chatPreviewMsg struct {
@@ -66,13 +69,16 @@ func (a *app) syncChatPreview() tea.Cmd {
 	if p.follow == nil || p.follow.outlived(row.sess.Holder) {
 		p.follow = newChatFollow(a.ctx)
 		p.failed = false
-		store, id := a.store, want
+		store, id, f, whole := a.store, want, p.follow, p.whole
 		cmds = append(cmds, p.follow.start(a.sessions, id, func(ctx context.Context) (*transcript.Conversation, error) {
 			saved, err := store.SessionTranscript(ctx, id)
 			if err != nil {
 				return nil, err
 			}
-			return transcript.NewConversationAt(max(saved.Size-previewTail, 0)), nil
+			if f.size = saved.Size; !whole {
+				f.from = max(f.size-previewTail, 0)
+			}
+			return transcript.NewConversationAt(f.from), nil
 		}))
 	}
 	return tea.Batch(cmds...)
@@ -103,6 +109,13 @@ func (a *app) applyPreviewItems(msg chatItemsMsg) tea.Cmd {
 	if msg.items != nil {
 		p.items = msg.items
 	}
+	// The end of a long command's output, or one huge line, shows nothing:
+	// read it all instead.
+	if f := msg.follow; f.from > 0 && (msg.offset >= f.size || msg.ended) && !shows(p.items) {
+		f.stop()
+		p.follow, p.items, p.answered, p.whole = nil, nil, false, true
+		return a.syncChatPreview()
+	}
 	var next tea.Cmd
 	switch {
 	case !msg.ended:
@@ -118,6 +131,18 @@ func (a *app) applyPreviewItems(msg chatItemsMsg) tea.Cmd {
 		a.renderAgentPane()
 	}
 	return next
+}
+
+// shows reports whether any item is one the conversation draws.
+func shows(items []api.TranscriptItem) bool {
+	return slices.ContainsFunc(items, func(it api.TranscriptItem) bool {
+		switch it.Kind {
+		case api.TranscriptUserMessage, api.TranscriptAgentText, api.TranscriptThinking,
+			api.TranscriptPlan, api.TranscriptToolCall:
+			return true
+		}
+		return false
+	})
 }
 
 // chatPreviewLines is the end of the selected session's conversation at the

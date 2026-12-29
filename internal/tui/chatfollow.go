@@ -23,7 +23,7 @@ type chatFollow struct {
 	cancel context.CancelFunc
 	conv   *transcript.Conversation // the reader goroutine's while it runs
 
-	updates chan []api.TranscriptItem
+	updates chan chatUpdate
 	ended   chan error
 	// Both are touched only by next, one call at a time.
 	last time.Time
@@ -31,6 +31,15 @@ type chatFollow struct {
 	// session with another holder since has been resumed.
 	done   bool
 	holder string
+	// from and size are where the preview's stream began and how much was
+	// saved then; open sets them before anything is read.
+	from, size int64
+}
+
+// chatUpdate is the conversation so far and the byte of the file it is at.
+type chatUpdate struct {
+	items  []api.TranscriptItem
+	offset int64
 }
 
 func (f *chatFollow) stop() {
@@ -48,6 +57,7 @@ func (f *chatFollow) outlived(holder string) bool {
 type chatItemsMsg struct {
 	follow *chatFollow
 	items  []api.TranscriptItem // nil when there is nothing new
+	offset int64
 	ended  bool
 	err    error
 }
@@ -73,7 +83,7 @@ func newChatFollow(parent context.Context) *chatFollow {
 	ctx, cancel := context.WithCancel(parent)
 	return &chatFollow{
 		ctx: ctx, cancel: cancel,
-		updates: make(chan []api.TranscriptItem, 1), ended: make(chan error, 1),
+		updates: make(chan chatUpdate, 1), ended: make(chan error, 1),
 	}
 }
 
@@ -92,7 +102,7 @@ func (f *chatFollow) start(sessions SessionControl, id int64,
 				case <-f.updates:
 				default:
 				}
-				f.updates <- conv.Items() // never blocks: only this sends
+				f.updates <- chatUpdate{conv.Items(), conv.Offset()} // never blocks: only this sends
 			})
 		}()
 		return f.next()()
@@ -111,12 +121,13 @@ func (f *chatFollow) next() tea.Cmd {
 		}
 		defer func() { f.last = time.Now() }()
 		select {
-		case items := <-f.updates:
-			return chatItemsMsg{follow: f, items: items}
+		case u := <-f.updates:
+			return chatItemsMsg{follow: f, items: u.items, offset: u.offset}
 		case err := <-f.ended:
 			msg := chatItemsMsg{follow: f, ended: true, err: err}
 			select { // the last change may still be waiting
-			case msg.items = <-f.updates:
+			case u := <-f.updates:
+				msg.items, msg.offset = u.items, u.offset
 			default:
 			}
 			return msg
