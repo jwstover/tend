@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // Workflow steps were run as `claude -p` before they ran over ACP (tend task
@@ -38,12 +39,50 @@ type HeadlessResult struct {
 	// after a step was interrupted before claude got going. Nothing of the
 	// step ran.
 	NoSession bool
+	// APIErrorStatus is the HTTP status of the API error that ended the
+	// session (429 when a usage limit cut it off), zero when there was none.
+	APIErrorStatus int
+	// RateLimit is the last rate_limit_event the stream carried before its
+	// result; its Status is empty when it carried none (or Found is false).
+	RateLimit RateLimit
 }
 
-// streamEvent is the subset of a stream-json line ParseStream reads. Every
-// other event type (system, assistant, user, rate_limit_event, ...) and
-// every other field is ignored on purpose so the stream can grow without
-// breaking the parser.
+// RateLimit is one rate_limit_event's reading of the account's usage
+// limit. Claude Code emits one with every turn; Status is "allowed",
+// "allowed_warning" or "rejected", the last meaning the limit was hit.
+type RateLimit struct {
+	Status string
+	// Type names the window, e.g. "five_hour" or "seven_day".
+	Type string
+	// ResetsAt is when the window resets; zero when the event had none.
+	ResetsAt time.Time
+}
+
+// RateLimitRejected is the rate_limit_event status of a turn the usage
+// limit refused.
+const RateLimitRejected = "rejected"
+
+// UsageLimited reports whether the session ended because the account hit
+// its usage limit, and when that limit resets (zero when the stream did
+// not say). It looks at the structured fields rather than the result
+// text, whose wording varies ("session limit", "5-hour limit"): the
+// result is an error, and either the API refused with a 429 or the last
+// rate_limit_event was rejected.
+func (r HeadlessResult) UsageLimited() (resetsAt time.Time, limited bool) {
+	if !r.Found || !r.IsError {
+		return time.Time{}, false
+	}
+	if r.APIErrorStatus != 429 && r.RateLimit.Status != RateLimitRejected {
+		return time.Time{}, false
+	}
+	return r.RateLimit.ResetsAt, true
+}
+
+// streamEvent is the subset of a stream-json line ParseStream reads:
+// `result` events, and `rate_limit_event`s for the usage limit. Every
+// other event type (system, assistant, user, ...) and every other field
+// is ignored on purpose so the stream can grow without breaking the
+// parser.
 type streamEvent struct {
 	Type              string            `json:"type"`
 	Subtype           string            `json:"subtype"`
@@ -54,6 +93,12 @@ type streamEvent struct {
 	TotalCostUSD      float64           `json:"total_cost_usd"`
 	PermissionDenials []json.RawMessage `json:"permission_denials"`
 	StartupFailure    string            `json:"startup_failure_reason"`
+	APIErrorStatus    int               `json:"api_error_status"`
+	RateLimitInfo     *struct {
+		Status        string `json:"status"`
+		ResetsAt      int64  `json:"resetsAt"`
+		RateLimitType string `json:"rateLimitType"`
+	} `json:"rate_limit_info"`
 }
 
 // ParseStream reads a stream-json log — live from a pipe or after the
@@ -64,31 +109,67 @@ type streamEvent struct {
 // Only a read error is returned as an error; a stream with no result
 // event is a HeadlessResult with Found false.
 func ParseStream(r io.Reader) (HeadlessResult, error) {
-	var res HeadlessResult
+	var acc streamAcc
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	for sc.Scan() {
-		if ev, ok := parseResultLine(sc.Bytes()); ok {
-			res = ev
-		}
+		acc.consume(sc.Bytes())
 	}
 	if err := sc.Err(); err != nil {
-		return res, fmt.Errorf("reading stream-json: %w", err)
+		return acc.result(), fmt.Errorf("reading stream-json: %w", err)
 	}
-	return res, nil
+	return acc.result(), nil
 }
 
-// parseResultLine decodes one stream-json line, reporting true only for a
-// `result` event.
-func parseResultLine(line []byte) (HeadlessResult, bool) {
+// streamAcc folds stream-json lines into a HeadlessResult: the latest
+// result event, with the latest rate_limit_event attached to it.
+type streamAcc struct {
+	res   HeadlessResult
+	limit RateLimit
+}
+
+func (a *streamAcc) consume(line []byte) {
+	ev, ok := decodeEvent(line)
+	if !ok {
+		return
+	}
+	switch ev.Type {
+	case "result":
+		a.res = resultOf(ev)
+	case "rate_limit_event":
+		if info := ev.RateLimitInfo; info != nil {
+			a.limit = RateLimit{Status: info.Status, Type: info.RateLimitType}
+			if info.ResetsAt > 0 {
+				a.limit.ResetsAt = time.Unix(info.ResetsAt, 0)
+			}
+		}
+	}
+}
+
+func (a *streamAcc) result() HeadlessResult {
+	res := a.res
+	if res.Found {
+		res.RateLimit = a.limit
+	}
+	return res
+}
+
+// decodeEvent decodes one stream-json line, reporting false for anything
+// that is not a JSON object.
+func decodeEvent(line []byte) (streamEvent, bool) {
 	line = bytes.TrimSpace(line)
 	if len(line) == 0 || line[0] != '{' {
-		return HeadlessResult{}, false
+		return streamEvent{}, false
 	}
 	var ev streamEvent
-	if err := json.Unmarshal(line, &ev); err != nil || ev.Type != "result" {
-		return HeadlessResult{}, false
+	if err := json.Unmarshal(line, &ev); err != nil {
+		return streamEvent{}, false
 	}
+	return ev, true
+}
+
+// resultOf turns a `result` event into a HeadlessResult.
+func resultOf(ev streamEvent) HeadlessResult {
 	return HeadlessResult{
 		Found:             true,
 		Text:              ev.Result,
@@ -99,7 +180,8 @@ func parseResultLine(line []byte) (HeadlessResult, bool) {
 		CostUSD:           ev.TotalCostUSD,
 		PermissionDenials: len(ev.PermissionDenials),
 		NoSession:         ev.StartupFailure == "resume_target_not_found",
-	}, true
+		APIErrorStatus:    ev.APIErrorStatus,
+	}
 }
 
 // StepLogPath is where a step run's stream-json log lives:

@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // streamFixture is a trimmed copy of a real `claude -p --output-format
@@ -30,6 +31,7 @@ func TestParseStreamResult(t *testing.T) {
 		SessionID: "8c9ba8fe-daf9-4ac7-b691-36bf60b52168",
 		NumTurns:  1,
 		CostUSD:   0.02241385,
+		RateLimit: RateLimit{Status: "allowed"},
 	}
 	if got != want {
 		t.Errorf("ParseStream = %+v, want %+v", got, want)
@@ -37,6 +39,63 @@ func TestParseStreamResult(t *testing.T) {
 	text, err := got.ResultOrError()
 	if err != nil || text != "pong" {
 		t.Errorf("ResultOrError = (%q, %v), want (pong, nil)", text, err)
+	}
+	if _, limited := got.UsageLimited(); limited {
+		t.Error("UsageLimited = true for a successful result under an allowed limit")
+	}
+}
+
+// usageLimitFixture is the tail of a real step log (tend run 23) whose
+// session was cut off by the 5-hour usage limit: a rejected
+// rate_limit_event, the synthetic "You've hit your ..." message, and an
+// error result carrying the API's 429.
+const usageLimitFixture = `{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1789587000,"rateLimitType":"five_hour"},"session_id":"s1"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1789587000,"rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":1.04,"resetsAt":1789587000},"seven_day":{"utilization":0.22,"resetsAt":1789700400}}},"session_id":"s1"}
+{"type":"assistant","message":{"model":"<synthetic>","role":"assistant","content":[{"type":"text","text":"You've hit your session limit · resets 12:40pm (America/New_York)"}]},"session_id":"s1"}
+{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"terminal_reason":"api_error","result":"You've hit your session limit · resets 12:40pm (America/New_York)","session_id":"s1","num_turns":40}
+`
+
+func TestParseStreamUsageLimit(t *testing.T) {
+	got, err := ParseStream(strings.NewReader(usageLimitFixture))
+	if err != nil {
+		t.Fatalf("ParseStream: %v", err)
+	}
+	if got.APIErrorStatus != 429 {
+		t.Errorf("APIErrorStatus = %d, want 429", got.APIErrorStatus)
+	}
+	wantLimit := RateLimit{Status: RateLimitRejected, Type: "five_hour", ResetsAt: time.Unix(1789587000, 0)}
+	if got.RateLimit != wantLimit {
+		t.Errorf("RateLimit = %+v, want the last (rejected) event %+v", got.RateLimit, wantLimit)
+	}
+	resets, limited := got.UsageLimited()
+	if !limited || !resets.Equal(wantLimit.ResetsAt) {
+		t.Errorf("UsageLimited = (%v, %v), want (%v, true)", resets, limited, wantLimit.ResetsAt)
+	}
+}
+
+// Either signal alone marks a usage limit: a 429 with no rate_limit_event
+// (reset time unknown), or a rejected event on an error result. Neither
+// counts on a result that is not an error.
+func TestUsageLimitedSignals(t *testing.T) {
+	reset := time.Unix(1789587000, 0)
+	for _, tc := range []struct {
+		name      string
+		res       HeadlessResult
+		limited   bool
+		wantReset time.Time
+	}{
+		{"429 without an event", HeadlessResult{Found: true, IsError: true, APIErrorStatus: 429}, true, time.Time{}},
+		{"rejected event without a status", HeadlessResult{Found: true, IsError: true, RateLimit: RateLimit{Status: RateLimitRejected, ResetsAt: reset}}, true, reset},
+		{"other API error", HeadlessResult{Found: true, IsError: true, APIErrorStatus: 500, RateLimit: RateLimit{Status: "allowed"}}, false, time.Time{}},
+		{"success under a rejected event", HeadlessResult{Found: true, RateLimit: RateLimit{Status: RateLimitRejected}}, false, time.Time{}},
+		{"no result", HeadlessResult{APIErrorStatus: 429}, false, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resets, limited := tc.res.UsageLimited()
+			if limited != tc.limited || !resets.Equal(tc.wantReset) {
+				t.Errorf("UsageLimited = (%v, %v), want (%v, %v)", resets, limited, tc.wantReset, tc.limited)
+			}
+		})
 	}
 }
 

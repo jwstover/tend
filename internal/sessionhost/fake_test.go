@@ -314,6 +314,10 @@ func (f *fake) turn(id json.RawMessage, text string) {
 		}
 		f.update(map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "turn-1", "state": "completed"})
 		return
+	case "limited": // refused once, with the error data given
+		record("limited.txt", text)
+		f.send(rpc{ID: id, Error: map[string]any{"code": -32003, "message": "limit reached", "data": json.RawMessage(rest)}})
+		return
 	case "exit":
 		os.Exit(3)
 	case "slow":

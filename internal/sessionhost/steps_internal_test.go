@@ -2,8 +2,10 @@ package sessionhost
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/jwstover/tend/internal/acp"
 	"github.com/jwstover/tend/internal/acpagent"
@@ -57,5 +59,39 @@ func TestDenialsOfOwnTurnsAddUp(t *testing.T) {
 	c.ownTurnDone("completed")
 	if c.own.Denials != 1 {
 		t.Errorf("denials = %d, want 1", c.own.Denials)
+	}
+}
+
+// Which failures of a prompt are worth waiting out, with the error data the
+// two adapters send.
+func TestUsageLimit(t *testing.T) {
+	reset := time.Date(2026, 12, 30, 17, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name, data string
+		code       int
+		limited    bool
+		resetsAt   time.Time
+	}{
+		{"claude's plan", `{"poolId":"plan","meterId":"five_hour","resetsAt":"2026-12-30T17:00:00.000Z","errorKind":"rate_limit","rateLimit":{"status":"rejected"}}`, acp.CodeQuotaExceeded, true, reset},
+		{"claude's burst of requests", `{"errorKind":"rate_limit"}`, -32603, true, time.Time{}},
+		{"codex's plan", `{"poolId":"codex","meterId":"primary","resetsAt":"2026-12-30T17:00:00Z"}`, acp.CodeQuotaExceeded, true, reset},
+		{"codex's credits", `{"poolId":"credits"}`, acp.CodeQuotaExceeded, false, time.Time{}},
+		{"codex's spend limit", ``, acp.CodeQuotaExceeded, false, time.Time{}},
+		{"another error", `{"errorKind":"server_error"}`, -32603, false, time.Time{}},
+	} {
+		got := usageLimit(&acp.Error{Code: tc.code, Data: json.RawMessage(tc.data)})
+		if (got != nil) != tc.limited || got != nil && !got.ResetsAt.Equal(tc.resetsAt) {
+			t.Errorf("%s: %+v, want limited %v until %v", tc.name, got, tc.limited, tc.resetsAt)
+		}
+	}
+}
+
+// A turn claude took by itself has no request to fail; its result says so.
+func TestOwnTurnCutOffByAUsageLimit(t *testing.T) {
+	c := newConversation()
+	c.result = &sdkResult{Result: "You've hit your limit", APIErrorStatus: 429}
+	c.ownTurnDone(acp.TaskFailed)
+	if c.own.UsageLimit == nil {
+		t.Error("not seen as a usage limit")
 	}
 }

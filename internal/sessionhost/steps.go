@@ -452,6 +452,9 @@ func headless(p task.SessionPrompt) (agent.HeadlessResult, bool) {
 	case r.StopReason != acp.StopEndTurn:
 		out.IsError, out.Subtype = true, r.StopReason
 	}
+	if r.UsageLimit != nil {
+		out.RateLimit = agent.RateLimit{Status: agent.RateLimitRejected, ResetsAt: r.UsageLimit.ResetsAt}
+	}
 	return out, true
 }
 
