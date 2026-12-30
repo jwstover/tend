@@ -80,6 +80,7 @@ type driver struct {
 	isReady    bool
 	changing   *options
 	stopAsked  []string  // requests to stop what is left running, not yet sent
+	heldSince  time.Time // when holdBack began to stop what is running
 	active     time.Time // when something last happened
 	recapSince time.Time
 	// When waiting on the agent began: to be ready, to answer a change of
@@ -505,6 +506,9 @@ func (d *driver) step(ctx context.Context) (over bool) {
 		d.stopBackground(sess, key)
 	}
 	d.stopAsked = nil
+	if over := d.holdBack(ctx, sess); over {
+		return true
+	}
 	// A change under way holds back a prompt, never an interrupt or a stop.
 	if d.changing != nil {
 		switch {
@@ -776,6 +780,49 @@ func (d *driver) stopBackground(sess task.Session, asked string) {
 				acp.StopTaskParams{SessionID: sess.ExternalID, AsyncTaskID: id})
 		}
 	}
+}
+
+// holdBack stops what a step's agent does by itself while its run is paused
+// or cancelled: a command that ended just before may wake it at any time
+// after. It is asked of the database, so a later daemon does it too. An
+// agent that will not stop is ended.
+func (d *driver) holdBack(ctx context.Context, sess task.Session) (over bool) {
+	if len(d.conv.background) == 0 || !d.unwanted(ctx, sess) {
+		d.heldSince = time.Time{}
+		return false
+	}
+	if d.heldSince.IsZero() {
+		d.heldSince = time.Now()
+		d.cutStep(ctx)
+	}
+	if time.Since(d.heldSince) >= d.h.stopTimeout {
+		d.end(ctx)
+		return true
+	}
+	d.stopBackground(sess, "held"+strconv.FormatInt(d.heldSince.UnixNano(), 36))
+	return false
+}
+
+// unwanted reports whether the agent was last prompted by a run that is now
+// paused or cancelled. Someone who took the step over has prompted it since.
+func (d *driver) unwanted(ctx context.Context, sess task.Session) bool {
+	if d.setup.step == nil {
+		return false
+	}
+	run, err := d.h.store.GetRun(ctx, d.setup.step.RunID)
+	if err != nil || run.State != workflow.RunPaused && run.State != workflow.RunCancelled {
+		return false
+	}
+	prompts, err := d.h.store.SessionPrompts(ctx, sess.ID)
+	if err != nil {
+		return false
+	}
+	for _, p := range prompts {
+		if strconv.FormatInt(p.ID, 10) == d.conv.lastPrompt {
+			return strings.HasPrefix(p.RequestID, runnerPrompt)
+		}
+	}
+	return false
 }
 
 // cancelTurn interrupts the agent, and withdraws what it waits on.

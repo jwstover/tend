@@ -92,6 +92,72 @@ func TestPauseStopsBackgroundWork(t *testing.T) {
 	}
 }
 
+// An agent whose command has just ended when its run is paused has nothing to
+// stop yet, and wakes later: that is stopped too, by whichever daemon there
+// is then, and the resumed run goes on with the step.
+func TestPausedStepDoesNotWake(t *testing.T) {
+	for _, killed := range []bool{false, true} {
+		name := "same daemon"
+		if killed {
+			name = "a later daemon"
+		}
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, "")
+			r.flag("late", true)
+			run := r.startRun(nil, "wakes x")
+			r.sent("wakes x")
+			sess := r.stepSession(run)
+			r.eventually("the prompt's turn to end", func() bool { return r.get(sess.ID).Status == api.StatusIdle })
+			r.flag("bg-done", true)
+			r.eventually("the command to end", func() bool { return len(r.did("ended.txt")) == 1 })
+			r.must(api.MethodRunPause, api.RunActionParams{RequestID: daemonclient.NewRequestID(), RunID: run}, nil)
+			r.eventually("the run to be let go of", func() bool {
+				got := r.run(run).Run
+				return got.State == api.RunPaused && !got.Driving
+			})
+			if killed {
+				r.kill()
+				r.revive()
+			}
+			r.flag("late", false)
+			r.eventually("the turn to be stopped", func() bool {
+				got := r.did("stops.txt")
+				return len(got) > 0 && got[0] == "turn-1"
+			})
+			r.eventually("the session to be idle", func() bool { return r.get(sess.ID).Status == api.StatusIdle })
+			r.must(api.MethodRunResume, api.RunResumeParams{RequestID: daemonclient.NewRequestID(), RunID: run}, nil)
+			r.runState(run, api.RunDone)
+			if got := r.did("prompts.txt"); len(got) != 2 {
+				t.Errorf("prompts = %q, want the step's and one to go on", got)
+			}
+		})
+	}
+}
+
+// Whoever takes a paused step over may leave a command running, and the
+// agent may wake for it: that is theirs, not the paused run's.
+func TestTakenOverStepMayWake(t *testing.T) {
+	r := newRig(t, "")
+	run := r.startRun(nil, "slow 400")
+	r.sent("slow 400")
+	sess := r.stepSession(run)
+	r.must(api.MethodRunPause, api.RunActionParams{RequestID: daemonclient.NewRequestID(), RunID: run}, nil)
+	r.eventually("the run to be let go of", func() bool {
+		got := r.run(run).Run
+		return got.State == api.RunPaused && !got.Driving
+	})
+	r.must(api.MethodSessionPrompt, api.SessionPromptParams{
+		RequestID: daemonclient.NewRequestID(), SessionID: sess.ID, Text: "wakes mine"}, nil)
+	r.sent("wakes mine")
+	time.Sleep(500 * time.Millisecond)
+	r.flag("bg-done", true)
+	r.eventually("the agent to wake", func() bool { return len(r.did("woke.txt")) == 1 })
+	time.Sleep(500 * time.Millisecond)
+	r.flag("done", true)
+	r.eventually("the session to be idle", func() bool { return r.get(sess.ID).Status == api.StatusIdle })
+	want(t, "stops", r.did("stops.txt"))
+}
+
 // A daemon told to stop while a step's agent is getting ready leaves the run
 // for the next one.
 func TestStoppingTheDaemonMidStartFailsNoRun(t *testing.T) {

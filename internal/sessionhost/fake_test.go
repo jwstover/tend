@@ -277,7 +277,11 @@ func (f *fake) turn(id json.RawMessage, text string) {
 			time.Sleep(20 * time.Millisecond)
 		}
 		f.update(map[string]any{"sessionUpdate": "async_task_state_update", "asyncTaskId": "bg-1", "state": "completed"})
+		record("ended.txt", "bg-1")
 		time.Sleep(400 * time.Millisecond) // longer than the runner looks
+		for flag("late") {
+			time.Sleep(20 * time.Millisecond)
+		}
 		f.spawn("turn-1", "turn")
 		f.chunk("it is over: ")
 		record("woke.txt", "woke")

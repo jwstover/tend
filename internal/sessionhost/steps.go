@@ -378,7 +378,8 @@ func (a *afterTurn) over(finished bool, since time.Time, settle time.Duration) b
 // stopBackground stops what the agent has left running, and the turn it is
 // taking by itself, keeping the session. One that will not stop is ended.
 // p, the prompt it was all for, is then not done, so that the step is gone
-// on with when its run is.
+// on with when its run is. Nor is it when the agent may yet wake for a
+// command that has just ended: the driver then stops that (holdBack).
 func (s Steps) stopBackground(ctx context.Context, sessionID int64, p task.SessionPrompt) {
 	sess, err := s.h.store.GetSession(ctx, sessionID)
 	if err != nil || sess.Holder == "" {
@@ -389,7 +390,8 @@ func (s Steps) stopBackground(ctx context.Context, sessionID int64, p task.Sessi
 		return
 	}
 	quiet := func() bool { a := d.after.Load(); return a != nil && a.running == 0 }
-	if quiet() {
+	wakes := func() bool { a := d.after.Load(); return time.Since(a.changed) <= s.h.backgroundSettle }
+	if quiet() && !wakes() {
 		return
 	}
 	if err := s.h.store.CutPrompt(ctx, p.ID); err != nil {
