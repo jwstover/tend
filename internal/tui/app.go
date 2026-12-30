@@ -339,10 +339,28 @@ type flash struct {
 	isErr bool
 }
 
+// taskScope is what narrows a task query besides the view mode. Loads run
+// concurrently and can land in any order, so each result carries the scope
+// it was issued with, to be dropped if the app has moved on. projectID is a
+// value, not the filter's pointer, which changes on every projects reload.
+type taskScope struct {
+	projectID int64 // 0 is every project
+	completed bool
+}
+
+func (a app) taskScope() taskScope {
+	scope := taskScope{completed: a.showCompleted}
+	if a.projectFilter != nil {
+		scope.projectID = *a.projectFilter
+	}
+	return scope
+}
+
 // Messages produced by commands.
 type (
 	tasksLoadedMsg struct {
 		mode     viewMode
+		scope    taskScope // what the query was narrowed to when it was issued
 		tasks    []task.Task
 		counts   map[int64]task.ChildCount
 		blockers map[int64]task.BlockerCount
@@ -911,7 +929,10 @@ func (a app) Init() tea.Cmd {
 	// Startup is the one moment guaranteed to happen after a host
 	// reboot, which is exactly when a session backgrounded before the
 	// reboot is owed a recap nobody has settled (see drainRecapsCmd).
-	return tea.Batch(tea.RequestBackgroundColor, a.loadTasks(a.mode), a.loadProjects(), a.drainRecapsCmd())
+	//
+	// The tasks are not loaded here: which project to load is only known
+	// once projectsLoadedMsg restores the selection, and that loads them.
+	return tea.Batch(tea.RequestBackgroundColor, a.loadProjects(), a.drainRecapsCmd())
 }
 
 // backgroundInterval is how soon a terminal theme change shows up. A check
@@ -988,8 +1009,12 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return applyDeferredReload(a.handleKey(msg))
 
 	case tasksLoadedMsg:
-		a.loaded = true
 		settle := a.liveReloadSettled()
+		// Whatever changed the scope also issued a load for the new one.
+		if msg.scope != a.taskScope() {
+			return a, settle
+		}
+		a.loaded = true
 		if msg.mode != a.mode {
 			return a, settle
 		}
@@ -2991,7 +3016,7 @@ func (a app) loadTasks(mode viewMode) tea.Cmd {
 		if err != nil {
 			statuses = nil
 		}
-		return tasksLoadedMsg{mode: mode, tasks: tasks, counts: counts, blockers: blockers, tags: tags,
+		return tasksLoadedMsg{mode: mode, scope: a.taskScope(), tasks: tasks, counts: counts, blockers: blockers, tags: tags,
 			sessions: statuses, inbox: inbox}
 	}
 }
