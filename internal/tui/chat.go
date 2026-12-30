@@ -45,6 +45,10 @@ const (
 // for the tests.
 var chatArmDelay = 600 * time.Millisecond
 
+// chatExitWindow is how soon a second ctrl+d must follow the first to end
+// the session. A var for the tests.
+var chatExitWindow = time.Second
+
 type chatState struct {
 	// takeover is set when the session is a paused step's: leaving asks
 	// what its run does next (takeover.go).
@@ -62,6 +66,8 @@ type chatState struct {
 	loaded  bool
 	perms   []task.SessionPermission
 	armedAt map[int64]time.Time // by permission id, when digits start to work
+	// exitUntil is until when a second ctrl+d ends the session.
+	exitUntil time.Time
 
 	items   []api.TranscriptItem
 	follow  *chatFollow
@@ -319,6 +325,9 @@ func (a app) runningLines() []string {
 // --- keys -------------------------------------------------------------------
 
 func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	// Any key between two ctrl+d makes the second a first one again.
+	exitUntil := a.chat.exitUntil
+	a.chat.exitUntil = time.Time{}
 	// The list of commands has the keys that move and pick in it.
 	if a.chat.composing && a.completionKey(msg.String()) {
 		return a, nil
@@ -365,6 +374,11 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		case "enter":
 			return a, a.chatSend()
+		case "ctrl+d":
+			// With a draft it is the box's own delete-forward.
+			if a.chat.input.Value() == "" {
+				return a, a.chatCtrlD(exitUntil)
+			}
 		}
 		// With nothing typed, a digit answers a waiting request.
 		if n, ok := chatOption(msg); ok && a.chat.input.Value() == "" &&
@@ -411,7 +425,7 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "X":
 		a.armSessionStop()
 	case "?":
-		a.status = flash{text: "i/esc type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit or X end · q/ctrl+h back"}
+		a.status = flash{text: "i/esc type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit, X or ctrl+d twice in the box end · q/ctrl+h back"}
 	default:
 		if n, ok := chatOption(msg); ok {
 			return a, a.chatAnswer(n)
@@ -528,8 +542,24 @@ func (a app) chatStopRunning() tea.Cmd {
 // chatExit is tend's own command, never sent to the agent.
 const chatExit = "/exit"
 
-// chatExitSession ends the session and leaves the view, without asking: it
-// was typed out in full.
+// chatCtrlD ends the session on the second of two quick presses, as ctrl+d
+// does in a terminal session. until is when the first one lapses.
+func (a *app) chatCtrlD(until time.Time) tea.Cmd {
+	now := time.Now()
+	if now.Before(until) {
+		return a.chatExitSession()
+	}
+	a.chat.exitUntil = now.Add(chatExitWindow)
+	text := "press ctrl+d again quickly to end the session"
+	if a.chat.sess.Status == task.SessionEnded {
+		text = "press ctrl+d again quickly to leave"
+	}
+	a.status = flash{text: text}
+	return nil
+}
+
+// chatExitSession ends the session and leaves the view, without asking:
+// /exit was typed out in full, or ctrl+d pressed twice.
 func (a *app) chatExitSession() tea.Cmd {
 	c := &a.chat
 	if c.id == 0 {
@@ -780,6 +810,9 @@ func (a app) chatHints() [][2]string {
 		hints = append([][2]string{{"ctrl+c", "stop command"}}, hints...)
 	case a.chat.composing:
 		hints = append(hints, [2]string{"pgup/pgdn", "scroll"})
+	}
+	if a.chat.composing && a.chat.input.Value() == "" {
+		hints = append(hints, [2]string{"ctrl+d twice", "end"})
 	}
 	return hints
 }
