@@ -596,6 +596,8 @@ type app struct {
 	cs       chatStart
 	choice   chatChoice // the picker of a session's model or mode
 	sessions SessionControl
+	// chatDrafts are unsent prompts of chats that were left, by session id.
+	chatDrafts map[int64]string
 
 	ctx   context.Context
 	store Store
