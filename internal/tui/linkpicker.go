@@ -36,15 +36,12 @@ type linkRow struct {
 	missing bool  // linked, but the repo no longer has the branch
 }
 
-// linkPicker is the picker's state, one field on app.
+// linkPicker is the shared picker over linkRows plus what a visit needs to
+// remember, one field on app.
 type linkPicker struct {
-	open      bool
+	picker[linkRow]
 	taskID    int64
 	task      task.Task
-	label     string
-	query     string
-	sel       int
-	rows      []linkRow
 	extra     []string // repos added with ctrl+o during this visit
 	relinkID  int64    // non-zero: the next branch picked replaces this missing link
 	relinkRow linkRow
@@ -198,85 +195,69 @@ func hasTaskHint(name string, hints []string) bool {
 
 func (a *app) openLinkPicker(msg linkPickerLoadedMsg) {
 	if msg.reopen && a.lp.open && a.lp.taskID == msg.task.ID {
-		a.lp.rows = msg.rows
-		a.lp.sel = min(a.lp.sel, max(len(a.linkPickerMatches())-1, 0))
+		a.lp.items = msg.rows
+		a.lp.scroll(a.height)
 		return
 	}
-	a.lp = linkPicker{open: true, taskID: msg.task.ID, task: msg.task, label: msg.task.Title, rows: msg.rows}
+	a.lp = linkPicker{
+		picker: picker[linkRow]{
+			open: true, numbered: true, items: msg.rows,
+			label: func(r linkRow) string { return r.name },
+			group: func(r linkRow) string { return r.repo },
+		},
+		taskID: msg.task.ID, task: msg.task,
+	}
 }
 
 func (a *app) closeLinkPicker() { a.lp = linkPicker{} }
 
-// linkPickerMatches narrows the rows with the fuzzy filter, substring hits
-// first, matching the workflow picker.
-func (a app) linkPickerMatches() []linkRow {
-	return fuzzyFilter(a.lp.query, a.lp.rows, func(r linkRow) string { return r.name })
+// setRelink starts re-linking the missing row r, or ends it when r is the
+// zero row. The line that says so takes a row of the picker's height.
+func (a *app) setRelink(r linkRow) {
+	a.lp.relinkID, a.lp.relinkRow, a.lp.note = r.linkID, r, 0
+	if r.linkID != 0 {
+		a.lp.note = 1
+	}
+	a.lp.scroll(a.height)
 }
 
 func (a app) openLinkPickerFor(t task.Task) tea.Cmd { return a.loadLinkPicker(t, nil, false) }
 
-// handleLinkPickerKey owns the keyboard while the picker is open.
+// handleLinkPickerKey owns the keyboard while the picker is open: the
+// shared picker's keys, plus ctrl+o to add a repo and ctrl+x to unlink a
+// missing branch.
 func (a app) handleLinkPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	rows := a.linkPickerMatches()
-	act := func(r linkRow) (tea.Model, tea.Cmd) {
-		if a.lp.relinkID != 0 {
-			return a.relinkTo(r)
-		}
-		if r.missing {
-			a.lp.relinkID, a.lp.relinkRow = r.linkID, r
-			a.status = flash{text: fmt.Sprintf("pick the branch to re-link %s to (esc cancels)", r.name)}
-			return a, nil
-		}
-		return a, a.toggleLink(a.lp.taskID, r)
-	}
-
 	switch msg.String() {
-	case "esc":
-		if a.lp.relinkID != 0 {
-			a.lp.relinkID = 0
-			return a, nil
-		}
-		a.closeLinkPicker()
-		return a, nil
-	case "enter":
-		if sel := a.lp.sel; sel >= 0 && sel < len(rows) {
-			return act(rows[sel])
-		}
-		return a, nil
-	case "ctrl+x": // unlink a missing branch outright
-		if sel := a.lp.sel; sel >= 0 && sel < len(rows) && rows[sel].missing {
-			return a, a.toggleLink(a.lp.taskID, rows[sel])
+	case "ctrl+x":
+		if r, ok := a.lp.current(); ok && r.missing {
+			return a, a.toggleLink(a.lp.taskID, r)
 		}
 		return a, nil
 	case "ctrl+o":
 		return a, a.modal.Open(modalLinkRepo, false,
 			fmt.Sprintf("repo path to list branches from (#%d)", a.lp.taskID), a.lp.taskID, "")
-	case "up", "ctrl+p":
-		if a.lp.sel > 0 {
-			a.lp.sel--
-		}
-		return a, nil
-	case "down", "ctrl+n":
-		if a.lp.sel < len(rows)-1 {
-			a.lp.sel++
-		}
-		return a, nil
-	case "backspace":
-		if r := []rune(a.lp.query); len(r) > 0 {
-			a.lp.query = string(r[:len(r)-1])
-		}
-		a.lp.sel = 0
-		return a, nil
 	}
-	if len(msg.Text) == 1 && msg.Text[0] >= '1' && msg.Text[0] <= '9' {
-		if idx := int(msg.Text[0] - '1'); idx < len(rows) {
-			return act(rows[idx])
+
+	action, idx := a.lp.key(msg, a.height)
+	switch action {
+	case pickerCancel:
+		if a.lp.relinkID != 0 {
+			a.setRelink(linkRow{})
+			return a, nil
 		}
-		return a, nil
-	}
-	if msg.Text != "" {
-		a.lp.query += msg.Text
-		a.lp.sel = 0
+		a.closeLinkPicker()
+	case pickerPick:
+		r, ok := a.lp.at(idx)
+		switch {
+		case !ok:
+		case a.lp.relinkID != 0:
+			return a.relinkTo(r)
+		case r.missing:
+			a.setRelink(r)
+			a.status = flash{text: fmt.Sprintf("pick the branch to re-link %s to (esc cancels)", r.name)}
+		default:
+			return a, a.toggleLink(a.lp.taskID, r)
+		}
 	}
 	return a, nil
 }
@@ -310,7 +291,7 @@ func (a app) relinkTo(r linkRow) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	id, t := a.lp.relinkID, a.lp.task
-	a.lp.relinkID = 0
+	a.setRelink(linkRow{})
 	return a, func() tea.Msg {
 		if err := a.store.RelinkBranch(a.ctx, id, r.name); err != nil {
 			return errMsg{err}
@@ -323,17 +304,17 @@ func (a app) relinkTo(r linkRow) (tea.Model, tea.Cmd) {
 // cursor does not move mid-visit.
 func (a *app) applyLinkToggle(msg linkToggledMsg) {
 	if a.lp.open && a.lp.taskID == msg.taskID {
-		for i := range a.lp.rows {
-			r := &a.lp.rows[i]
+		for i := range a.lp.items {
+			r := &a.lp.items[i]
 			if r.repo == msg.repo && r.name == msg.branch {
 				r.linked, r.linkID = msg.added, msg.link.ID
 				if !msg.added && r.missing {
-					a.lp.rows = slices.Delete(a.lp.rows, i, i+1)
+					a.lp.items = slices.Delete(a.lp.items, i, i+1)
 				}
 				break
 			}
 		}
-		a.lp.sel = min(a.lp.sel, max(len(a.linkPickerMatches())-1, 0))
+		a.lp.scroll(a.height)
 	}
 	text := fmt.Sprintf("#%d unlinked from %s", msg.taskID, msg.branch)
 	if msg.added {
@@ -354,80 +335,47 @@ func (a app) submitLinkRepo(taskID int64, value string) (tea.Model, tea.Cmd) {
 	return a, a.loadLinkPicker(a.lp.task, a.lp.extra, true)
 }
 
-// linkPickerView renders the chooser box.
+// linkPickerView renders the chooser box: the branches under their repo's
+// heading, the linked ones checked, with the re-link line under the prompt
+// while one is pending.
 func (a app) linkPickerView() string {
 	s, g := a.styles, a.styles.Glyphs
-	w := max(a.width, 20)
-	cb := s.CardBorder
-	hbar := strings.Repeat(g.RuleH, w-4)
-	row := func(content string) string {
-		gap := max(w-5-lipgloss.Width(content), 0)
-		return "  " + cb.Render(g.RuleV) + " " + content +
-			strings.Repeat(" ", gap) + cb.Render(g.RuleV)
-	}
-
-	title := truncTail(a.lp.label, max(w-40, 10), g.Ellipsis)
-	head := s.Accent.Bold(true).Render(g.CaretClosed+" ") +
-		s.Title.Render("branches of ") +
-		s.Dimmed.Render(fmt.Sprintf("#%d %s", a.lp.taskID, title))
-	hint := s.FooterKey.Render("ctrl+o") + s.Muted.Render(" repo  ") +
-		s.FooterKey.Render("esc") + s.Muted.Render(" closes")
-	head += strings.Repeat(" ", max(w-5-lipgloss.Width(head)-lipgloss.Width(hint), 1)) + hint
-	lines := []string{"  " + cb.Render(g.BoxTL+hbar+g.BoxTR), row(head),
-		"  " + cb.Render(g.TeeRight+hbar+g.TeeLeft),
-		row(s.Accent.Bold(true).Render("❯ ") + s.Title.Render(a.lp.query) + s.Accent.Render("▏"))}
+	title := truncTail(a.lp.task.Title, max(a.width-40, 10), g.Ellipsis)
+	var note string
 	if a.lp.relinkID != 0 {
-		lines = append(lines, row(s.Accent.Render("re-linking "+a.lp.relinkRow.name+": pick the branch it moved to")))
+		note = s.Accent.Render(truncTail("re-linking "+a.lp.relinkRow.name+": pick the branch it moved to",
+			max(a.width-5, 10), g.Ellipsis))
 	}
-
-	rows := a.linkPickerMatches()
-	switch {
-	case len(a.lp.rows) == 0:
-		lines = append(lines, row("  "+s.Muted.Render("no branches")))
-	case len(rows) == 0:
-		lines = append(lines, row("  "+s.Muted.Render("no matching branches")))
-	}
-	sel := min(a.lp.sel, len(rows)-1)
-	lastRepo := ""
-	for i, r := range rows {
-		if r.repo != lastRepo {
-			lastRepo = r.repo
-			lines = append(lines, row(s.Muted.Render(truncTail(r.repo, max(w-8, 10), g.Ellipsis))))
-		}
-		num := fmt.Sprintf("%d ", i+1)
-		box := s.CheckOpen.Render(g.BoxUnchecked)
-		if r.linked {
-			box = s.CheckDone.Render(g.BoxChecked)
-		}
-		var tail string
-		switch {
-		case r.missing:
-			tail = "missing"
-		default:
-			tail = fmt.Sprintf("%d commits", r.commits)
-			if r.commits == 1 {
+	return a.lp.render(s, a.width, a.height, pickerView[linkRow]{
+		icon:  s.Accent.Bold(true).Render(g.CaretClosed + " "),
+		title: s.Title.Render("branches of ") + s.Dimmed.Render(fmt.Sprintf("#%d %s", a.lp.taskID, title)),
+		right: s.FooterKey.Render("ctrl+o") + s.Muted.Render(" repo  ") +
+			s.FooterKey.Render("esc") + s.Muted.Render(" closes"),
+		note: note,
+		row: func(r linkRow, selected bool, w int) string {
+			box := s.CheckOpen.Render(g.BoxUnchecked)
+			if r.linked {
+				box = s.CheckDone.Render(g.BoxChecked)
+			}
+			titleStyle, tailStyle := s.Dimmed, s.Faint
+			if selected {
+				titleStyle, tailStyle = s.Title, s.Muted
+			}
+			tail := fmt.Sprintf("%d commits", r.commits)
+			switch {
+			case r.missing:
+				tail, tailStyle = "missing", s.Accent
+			case r.commits == 1:
 				tail = "1 commit"
 			}
-			if r.dirty {
+			if r.dirty && !r.missing {
 				tail += " " + g.Ellipsis + " uncommitted"
 			}
-		}
-		fixed := 2 + len(num) + lipgloss.Width(box) + 1 + 2 + runeWidth(tail)
-		label := truncTail(r.name, max(w-5-fixed, 10), g.Ellipsis)
-		titleStyle, tailStyle := s.Dimmed, s.Faint
-		if i == sel {
-			titleStyle, tailStyle = s.Title, s.Muted
-		}
-		if r.missing {
-			tailStyle = s.Accent
-		}
-		content := "  " + s.Muted.Render(num)
-		if i == sel {
-			content = s.SelBar.Render(g.SelBar+" ") + s.Accent.Render(num)
-		}
-		content += box + " " + titleStyle.Render(label) + "  " + tailStyle.Render(tail)
-		lines = append(lines, row(content))
-	}
-	lines = append(lines, "  "+cb.Render(g.BoxBL+hbar+g.BoxBR))
-	return strings.Join(lines, "\n")
+			fixed := lipgloss.Width(box) + 1 + 2 + runeWidth(tail)
+			label := truncTail(r.name, max(w-fixed, 10), g.Ellipsis)
+			return box + " " + titleStyle.Render(label) + "  " + tailStyle.Render(tail)
+		},
+		empty:   "no branches",
+		noMatch: "no matching branches",
+	})
 }
