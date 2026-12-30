@@ -65,6 +65,7 @@ That's all you need for task tracking. The rest of the setup is optional.
 
 ```sh
 tend                      # open the TUI
+tend --project "my app"   # open the TUI on that project
 tend add "call the bank"  # capture to the inbox; doesn't open the TUI
 echo "idea" | tend a      # capture from stdin
 tend ls                   # print the live task list

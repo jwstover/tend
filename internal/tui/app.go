@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,7 +170,9 @@ type ChangeWatcher interface {
 // another process — an agent session's MCP server, `tend add` in another
 // shell, a workflow runner — commits to the database. A nil watcher runs the
 // TUI without live updates rather than refusing to start; the caller owns
-// the watcher's lifetime and closes it after Run returns.
+// the watcher's lifetime and closes it after Run returns. projectID, when
+// non-nil, is the project to open on instead of the stored one, which it
+// leaves as it was.
 //
 // The pollers run on their own goroutines (pollCtx), stopped when Run
 // returns, rather than as tea.Cmds driven by the Program's event loop: that
@@ -177,11 +180,12 @@ type ChangeWatcher interface {
 // tend (tea.ExecProcess pauses it to hand the terminal to the child
 // process), which is exactly when a background session's status most needs
 // to keep moving. See runSessionPoller and runChangeWatcher.
-func Run(ctx context.Context, s Store, watcher ChangeWatcher, dbPath string) error {
+func Run(ctx context.Context, s Store, watcher ChangeWatcher, dbPath string, projectID *int64) error {
 	pollCtx, stopPoll := context.WithCancel(ctx)
 	defer stopPoll()
 
 	model := newApp(ctx, s, dbPath)
+	model.startProject = projectID
 	defer model.runs.Close()
 	defer model.sessions.Close()
 	p := tea.NewProgram(model, tea.WithContext(ctx))
@@ -637,6 +641,7 @@ type app struct {
 	showProjects    bool                      // `[` toggles the column; auto-hidden when narrow
 	showArchived    bool                      // `C` in the column lists archived projects too, so one can be restored
 	loadedProjects  bool                      // first projectsLoadedMsg arrived
+	startProject    *int64                    // project asked for at launch (`tend --project`); nil opens on the stored one
 	expanded        map[int64]bool            // branch disclosure, by task ID, session-scoped
 	childCache      map[int64][]task.Task     // loaded children per parent
 	logCache        map[int64][]task.LogEntry // loaded task notes, for the detail pane
@@ -1064,6 +1069,14 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !a.loadedProjects {
 			a.loadedProjects = true
 			wantID, hadSelection = msg.active, msg.active != task.DefaultProjectID
+			// A project asked for by name wins, for this launch only: it is
+			// not stored. Unsorted then means Unsorted, not All, and an
+			// archived project brings its shelf into view.
+			if a.startProject != nil {
+				wantID, hadSelection = *a.startProject, true
+				a.showArchived = slices.ContainsFunc(a.archivedProjects(),
+					func(p task.Project) bool { return p.ID == wantID })
+			}
 		}
 		a.syncProjectCursor(wantID, hadSelection)
 		a.resize()
