@@ -152,6 +152,7 @@ func (a *app) enterChat(sessionID, taskID int64, agent string) tea.Cmd {
 		armedAt: map[int64]time.Time{}, input: newChatInput(a.isDark), bottom: true, returnMode: back,
 		toggled: map[string]bool{},
 	}
+	a.chat.input.SetValue(a.chatDrafts[sessionID])
 	a.mode = modeChat
 	a.status = flash{}
 	a.resize()
@@ -164,7 +165,10 @@ func (a *app) enterChat(sessionID, taskID int64, agent string) tea.Cmd {
 	return tea.Batch(a.chatCompose(), a.loadChatSession(), a.startChatFollow())
 }
 
+// leaveChat goes back to where the chat was opened from. The session goes on
+// without the view, and what was typed but not sent is there on return.
 func (a *app) leaveChat() tea.Cmd {
+	a.keepChatDraft()
 	ref, busy := a.chat.takeover, a.chat.takeover.set() && a.chatBusy()
 	a.chat.follow.stop()
 	a.chat = chatState{gen: a.chat.gen + 1, returnMode: a.chat.returnMode}
@@ -175,6 +179,23 @@ func (a *app) leaveChat() tea.Cmd {
 		cmds = append(cmds, a.takeoverLeft(ref, busy))
 	}
 	return tea.Batch(cmds...)
+}
+
+func (a *app) keepChatDraft() {
+	c := &a.chat
+	if c.id == 0 {
+		return
+	}
+	draft := c.input.Value()
+	// One being sent is the agent's already.
+	if c.sending || strings.TrimSpace(draft) == "" {
+		delete(a.chatDrafts, c.id)
+		return
+	}
+	if a.chatDrafts == nil {
+		a.chatDrafts = map[int64]string{}
+	}
+	a.chatDrafts[c.id] = draft
 }
 
 func (a *app) chatCompose() tea.Cmd {
@@ -325,6 +346,9 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		return a, a.leaveChat()
+	case "ctrl+h":
+		// As in a tmux session: back to tend, the agent left running.
+		return a, a.leaveChat()
 	case "pgup":
 		a.chatScroll(-a.chatPage())
 		return a, nil
@@ -387,7 +411,7 @@ func (a app) handleChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "X":
 		a.armSessionStop()
 	case "?":
-		a.status = flash{text: "i/esc type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit or X end · q back"}
+		a.status = flash{text: "i/esc type · J/K select · o unfold · Z all · m mode · M model · 1-9 answer · ctrl+c stop · /exit or X end · q/ctrl+h back"}
 	default:
 		if n, ok := chatOption(msg); ok {
 			return a, a.chatAnswer(n)
@@ -509,11 +533,12 @@ const chatExit = "/exit"
 func (a *app) chatExitSession() tea.Cmd {
 	c := &a.chat
 	if c.id == 0 {
-		a.status = flash{text: "the agent is still starting — esc, q leaves; X ends it once it is ready", isErr: true}
+		a.status = flash{text: "the agent is still starting — ctrl+h leaves; X ends it once it is ready", isErr: true}
 		return nil
 	}
 	gen, id, ended := c.gen, c.id, c.sess.Status == task.SessionEnded
 	sessions, ctx := a.sessions, a.ctx
+	c.input.Reset() // not a draft to come back to
 	leave := a.leaveChat()
 	if ended {
 		return leave
@@ -735,7 +760,7 @@ func (a app) permissionLines(p task.SessionPermission) []string {
 func (a app) chatHints() [][2]string {
 	var hints [][2]string
 	if a.chat.composing {
-		hints = [][2]string{{"⏎", "send"}, {"alt+⏎", "newline"}, {"shift+tab", "mode"}, {"ctrl+o", "model"}, {"ctrl+g", "editor"}, {"esc", "conversation"}}
+		hints = [][2]string{{"⏎", "send"}, {"alt+⏎", "newline"}, {"shift+tab", "mode"}, {"ctrl+o", "model"}, {"ctrl+g", "editor"}, {"esc", "conversation"}, {"ctrl+h", "back"}}
 		if len(a.completions()) > 0 {
 			return [][2]string{{"↑/↓", "choose"}, {"tab", "complete"}, {"⏎", "complete or send"}, {"esc", "close"}}
 		}
