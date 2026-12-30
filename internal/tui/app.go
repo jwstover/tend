@@ -957,8 +957,11 @@ func (a *app) setDark(isDark bool) tea.Cmd {
 	area := modalInputStyles(isDark)
 	area.Cursor.Blink = a.modal.area.Styles().Cursor.Blink
 	a.modal.area.SetStyles(area)
+	if a.mode == modeChat {
+		a.chat.input.SetStyles(chatInputStyles(isDark))
+	}
 
-	a.resize()
+	a.resize() // also renders conversations again
 	return tea.Batch(a.rebuildList(), a.syncDetail(true))
 }
 

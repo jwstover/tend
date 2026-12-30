@@ -479,7 +479,7 @@ func TestChatExit(t *testing.T) {
 
 // detailOf is what a request with RPC id 1 shows, its diffs as marked lines.
 func detailOf(items []api.TranscriptItem) []string {
-	out, diffs := newChatCache(80).permissionDetail(task.SessionPermission{Holder: "h", RPCID: "1"}, items)
+	out, diffs := newChatCache(80, true).permissionDetail(task.SessionPermission{Holder: "h", RPCID: "1"}, items)
 	for _, f := range diffs {
 		out = append(out, f.Path())
 		for _, h := range f.Hunks {

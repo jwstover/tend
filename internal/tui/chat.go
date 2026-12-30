@@ -117,7 +117,15 @@ type (
 	}
 )
 
-func newChatInput() textarea.Model {
+// chatInputStyles are the modal's, without the blink: a blink is a redraw of
+// the whole view.
+func chatInputStyles(isDark bool) textarea.Styles {
+	st := modalInputStyles(isDark)
+	st.Cursor.Blink = false
+	return st
+}
+
+func newChatInput(isDark bool) textarea.Model {
 	ta := textarea.New()
 	ta.ShowLineNumbers = false
 	ta.Prompt = "▌ "
@@ -126,10 +134,7 @@ func newChatInput() textarea.Model {
 	ta.MinHeight = 1
 	ta.MaxHeight = chatMaxInput
 	ta.MaxContentHeight = 10000 // how much a prompt holds; MaxHeight only what shows
-	st := textarea.DefaultStyles(true)
-	st.Focused.CursorLine = lipgloss.NewStyle()
-	st.Cursor.Blink = false // a blink is a redraw of the whole view
-	ta.SetStyles(st)
+	ta.SetStyles(chatInputStyles(isDark))
 	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"))
 	return ta
 }
@@ -144,7 +149,7 @@ func (a *app) enterChat(sessionID, taskID int64, agent string) tea.Cmd {
 	a.chat.follow.stop()
 	a.chat = chatState{
 		gen: a.chat.gen + 1, id: sessionID, taskID: taskID, agent: agent,
-		armedAt: map[int64]time.Time{}, input: newChatInput(), bottom: true, returnMode: back,
+		armedAt: map[int64]time.Time{}, input: newChatInput(a.isDark), bottom: true, returnMode: back,
 		toggled: map[string]bool{},
 	}
 	a.mode = modeChat
@@ -258,8 +263,8 @@ func (a *app) chatRender() {
 func (a *app) chatResize() {
 	width := max(a.width-4, 20)
 	a.chat.input.SetWidth(max(a.width-2, 20))
-	if a.chat.cache == nil || a.chat.cache.width != width {
-		a.chat.cache = newChatCache(width)
+	if a.chat.cache == nil || a.chat.cache.width != width || a.chat.cache.dark != a.isDark {
+		a.chat.cache = newChatCache(width, a.isDark)
 		a.chatRender()
 	}
 }

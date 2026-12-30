@@ -183,8 +183,8 @@ func (a *app) conversationLines(p *chatPreview, sess task.Session, width int) []
 		return note("loading conversation" + s.Glyphs.Ellipsis)
 	}
 	inner := max(width-3, 20)
-	if p.cache == nil || p.cache.width != inner {
-		p.cache = newChatCache(inner)
+	if p.cache == nil || p.cache.width != inner || p.cache.dark != a.isDark {
+		p.cache = newChatCache(inner, a.isDark)
 	}
 	p.cache.cwd = sess.Cwd
 	running, stopped := p.cache.running(p.items, sess.Holder)

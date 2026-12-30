@@ -14,7 +14,6 @@ import (
 	"unicode"
 
 	"charm.land/glamour/v2"
-	glamourstyles "charm.land/glamour/v2/styles"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jwstover/tend/internal/api"
@@ -64,10 +63,11 @@ type chatBlock struct {
 	lines               []string
 }
 
-// chatCache holds the rendered blocks for one width. It is maps and a
+// chatCache holds the rendered blocks for one width and background. It is maps and a
 // renderer, so copies of the app share it.
 type chatCache struct {
 	width    int
+	dark     bool // the terminal background it was rendered for
 	cwd      string
 	renderer *glamour.TermRenderer
 	blocks   map[string]chatBlock
@@ -77,15 +77,15 @@ type chatCache struct {
 	renders  int                    // blocks rendered, for the tests
 }
 
-func newChatCache(width int) *chatCache {
+func newChatCache(width int, isDark bool) *chatCache {
 	// A chat keeps the agent's line breaks, where a task body reflows.
 	r, _ := glamour.NewTermRenderer(
-		glamour.WithStandardStyle(glamourstyles.DarkStyle),
+		glamour.WithStyles(bodyStyle(isDark)),
 		glamour.WithWordWrap(max(width, 10)),
 		glamour.WithPreservedNewLines(),
 	)
 	return &chatCache{
-		width: width, renderer: r, blocks: map[string]chatBlock{},
+		width: width, dark: isDark, renderer: r, blocks: map[string]chatBlock{},
 		messages: map[string]chatMessage{}, requests: map[int64]toolCall{}, pieces: map[string][]string{},
 	}
 }
