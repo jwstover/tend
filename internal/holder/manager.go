@@ -262,7 +262,7 @@ func (m *Manager) spawn(ctx context.Context, h *Holder, env []string) error {
 			return ctx.Err()
 		case <-timeout:
 			_ = cmd.Process.Kill()
-			<-exited
+			_ = <-exited
 			return errors.New("it did not come up")
 		case err := <-exited:
 			if exists(inDir(h.dir, logFile)) {
