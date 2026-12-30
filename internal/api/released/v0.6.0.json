@@ -1,0 +1,1753 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "tend daemon",
+    "version": "1"
+  },
+  "methods": [
+    {
+      "name": "hello",
+      "summary": "The first call on a connection.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "client_version",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "api_versions",
+          "required": true,
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          }
+        },
+        {
+          "name": "snapshot_formats",
+          "schema": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/HelloResult"
+        }
+      }
+    },
+    {
+      "name": "daemon.status",
+      "summary": "Describe the running daemon.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/DaemonStatusResult"
+        }
+      }
+    },
+    {
+      "name": "daemon.restart",
+      "summary": "Restart the daemon, keeping running agents.",
+      "x-access": "local",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "name": "daemon.stop",
+      "summary": "Stop the daemon, keeping running agents.",
+      "x-access": "local",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "name": "events.subscribe",
+      "summary": "Get a snapshot, then changes.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "name": "stream.credit",
+      "summary": "Allow more bytes on a stream.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "stream",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        },
+        {
+          "name": "bytes",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "name": "stream.close",
+      "summary": "Close a stream.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "stream",
+          "required": true,
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Empty"
+        }
+      }
+    },
+    {
+      "name": "run.list",
+      "summary": "List runs.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "task_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "live_only",
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunListResult"
+        }
+      }
+    },
+    {
+      "name": "run.get",
+      "summary": "Get a run and its steps.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunGetResult"
+        }
+      }
+    },
+    {
+      "name": "run.start",
+      "summary": "Start a workflow on a task.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "workflow_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "task_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "cwd",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "schedule_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "due_only",
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunStartResult"
+        }
+      }
+    },
+    {
+      "name": "run.pause",
+      "summary": "Pause a run.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunResult"
+        }
+      }
+    },
+    {
+      "name": "run.cancel",
+      "summary": "Cancel a run.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunResult"
+        }
+      }
+    },
+    {
+      "name": "run.resume",
+      "summary": "Resume a paused run.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "start_over",
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunResult"
+        }
+      }
+    },
+    {
+      "name": "run.retry",
+      "summary": "Retry a failed run.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "fresh",
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunResult"
+        }
+      }
+    },
+    {
+      "name": "run.finish_step",
+      "summary": "Hand off the current step.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "outcome",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "deliverable",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/RunResult"
+        }
+      }
+    },
+    {
+      "name": "run.log",
+      "summary": "Stream a step's log.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "run_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "step_run_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "offset",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamResult"
+        }
+      }
+    },
+    {
+      "name": "approval.list",
+      "summary": "List open approvals.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "run_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ApprovalListResult"
+        }
+      }
+    },
+    {
+      "name": "approval.answer",
+      "summary": "Answer an approval.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "approval_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "option_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "message",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ApprovalAnswerResult"
+        }
+      }
+    },
+    {
+      "name": "session.list",
+      "summary": "List sessions.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "task_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "live_only",
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionListResult"
+        }
+      }
+    },
+    {
+      "name": "session.get",
+      "summary": "Get a session.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.start",
+      "summary": "Start an agent on a task.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "task_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "agent",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "cwd",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "model",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "mode",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "prompt",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.prompt",
+      "summary": "Send a prompt.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "text",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.interrupt",
+      "summary": "Interrupt the turn under way.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.stop",
+      "summary": "End a session.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.stop_background",
+      "summary": "Stop what the agent left running.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.resume",
+      "summary": "Start an ended session again.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.set_options",
+      "summary": "Change the model or mode.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "model",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "mode",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.transcript",
+      "summary": "Stream a session's transcript.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "offset",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamResult"
+        }
+      }
+    }
+  ],
+  "x-events": [
+    {
+      "name": "snapshot",
+      "summary": "Everything live.",
+      "x-access": "open",
+      "schema": {
+        "$ref": "#/components/schemas/SnapshotEvent"
+      }
+    },
+    {
+      "name": "session.changed",
+      "summary": "A session changed.",
+      "x-access": "open",
+      "schema": {
+        "$ref": "#/components/schemas/SessionChangedEvent"
+      }
+    },
+    {
+      "name": "run.changed",
+      "summary": "A run changed.",
+      "x-access": "open",
+      "schema": {
+        "$ref": "#/components/schemas/RunChangedEvent"
+      }
+    },
+    {
+      "name": "approval.changed",
+      "summary": "An approval was opened or answered.",
+      "x-access": "open",
+      "schema": {
+        "$ref": "#/components/schemas/ApprovalChangedEvent"
+      }
+    },
+    {
+      "name": "terminal.changed",
+      "summary": "A terminal changed.",
+      "x-access": "local",
+      "schema": {
+        "$ref": "#/components/schemas/TerminalChangedEvent"
+      }
+    },
+    {
+      "name": "tasks.changed",
+      "summary": "Read the tasks again.",
+      "x-access": "open",
+      "schema": {
+        "$ref": "#/components/schemas/TasksChangedEvent"
+      }
+    },
+    {
+      "name": "heartbeat",
+      "summary": "Sent every 15 seconds.",
+      "x-access": "open",
+      "schema": {
+        "$ref": "#/components/schemas/HeartbeatEvent"
+      }
+    }
+  ],
+  "x-streams": [
+    {
+      "name": "step_log",
+      "x-access": "open",
+      "openedBy": "run.log",
+      "resume": "byte offset",
+      "slowReader": "waits"
+    },
+    {
+      "name": "transcript",
+      "x-access": "open",
+      "openedBy": "session.transcript",
+      "resume": "byte offset",
+      "slowReader": "waits",
+      "item": {
+        "$ref": "#/components/schemas/TranscriptItem"
+      }
+    },
+    {
+      "name": "terminal",
+      "x-access": "local",
+      "resume": "snapshot",
+      "slowReader": "skips output, then sends a snapshot"
+    }
+  ],
+  "x-errors": {
+    "code": -32000,
+    "data": {
+      "$ref": "#/components/schemas/ErrorData"
+    }
+  },
+  "x-frames": {
+    "json": 0,
+    "stream": 1
+  },
+  "components": {
+    "schemas": {
+      "Actor": {
+        "type": "object",
+        "properties": {
+          "caller": {
+            "type": "string",
+            "enum": [
+              "local",
+              "device"
+            ]
+          },
+          "device_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "caller"
+        ]
+      },
+      "Approval": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/ApprovalAnswer"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "gate",
+              "permission"
+            ]
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalOption"
+            }
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_number": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "task_id",
+          "task_number",
+          "title",
+          "detail",
+          "options",
+          "created_at"
+        ]
+      },
+      "ApprovalAnswer": {
+        "type": "object",
+        "properties": {
+          "answered_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "by": {
+            "$ref": "#/components/schemas/Actor"
+          },
+          "message": {
+            "type": "string"
+          },
+          "option_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "option_id",
+          "by",
+          "answered_at"
+        ]
+      },
+      "ApprovalAnswerResult": {
+        "type": "object",
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/Approval"
+          }
+        },
+        "required": [
+          "approval"
+        ]
+      },
+      "ApprovalChangedEvent": {
+        "type": "object",
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/Approval"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "approval"
+        ]
+      },
+      "ApprovalListResult": {
+        "type": "object",
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Approval"
+            }
+          }
+        },
+        "required": [
+          "approvals"
+        ]
+      },
+      "ApprovalOption": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "needs_message": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "needs_message"
+        ]
+      },
+      "DaemonStatusResult": {
+        "type": "object",
+        "properties": {
+          "api_versions": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "daemon_version": {
+            "type": "string"
+          },
+          "instance_id": {
+            "type": "string"
+          },
+          "live_runs": {
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "daemon_version",
+          "api_versions",
+          "instance_id",
+          "started_at",
+          "live_runs"
+        ]
+      },
+      "Empty": {
+        "type": "object"
+      },
+      "ErrorData": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/ApprovalAnswer"
+          },
+          "api_versions": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            }
+          },
+          "daemon_version": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "not_found",
+              "invalid",
+              "not_allowed",
+              "already_answered",
+              "busy",
+              "ended",
+              "unsupported",
+              "agent_unavailable",
+              "outcome_unknown"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "HeartbeatEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq"
+        ]
+      },
+      "HelloResult": {
+        "type": "object",
+        "properties": {
+          "api_version": {
+            "type": "integer"
+          },
+          "caller": {
+            "type": "string",
+            "enum": [
+              "local",
+              "device"
+            ]
+          },
+          "daemon_version": {
+            "type": "string"
+          },
+          "instance_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "daemon_version",
+          "api_version",
+          "instance_id",
+          "caller"
+        ]
+      },
+      "Run": {
+        "type": "object",
+        "properties": {
+          "current_step": {
+            "$ref": "#/components/schemas/StepRun"
+          },
+          "current_step_name": {
+            "type": "string"
+          },
+          "current_step_run_id": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "driving": {
+            "type": "boolean"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "waiting_review",
+              "paused",
+              "done",
+              "failed",
+              "cancelled"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_number": {
+            "type": "integer"
+          },
+          "workflow_id": {
+            "type": "string"
+          },
+          "workflow_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "workflow_id",
+          "workflow_name",
+          "task_id",
+          "task_number",
+          "cwd",
+          "state",
+          "started_at"
+        ]
+      },
+      "RunChangedEvent": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "run"
+        ]
+      },
+      "RunGetResult": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepRun"
+            }
+          }
+        },
+        "required": [
+          "run",
+          "steps"
+        ]
+      },
+      "RunListResult": {
+        "type": "object",
+        "properties": {
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            }
+          }
+        },
+        "required": [
+          "runs"
+        ]
+      },
+      "RunResult": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          }
+        },
+        "required": [
+          "run"
+        ]
+      },
+      "RunStartResult": {
+        "type": "object",
+        "properties": {
+          "run": {
+            "$ref": "#/components/schemas/Run"
+          },
+          "skipped": {
+            "type": "string"
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "agent_session_id": {
+            "type": "string"
+          },
+          "can": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "prompt",
+                "interrupt",
+                "resume"
+              ]
+            }
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "last_active_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "started_by": {
+            "$ref": "#/components/schemas/Actor"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "working",
+              "idle",
+              "blocked",
+              "ended"
+            ]
+          },
+          "step_run_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_number": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "task_id",
+          "task_number",
+          "agent",
+          "status",
+          "cwd",
+          "label",
+          "started_at",
+          "last_active_at",
+          "started_by",
+          "can"
+        ]
+      },
+      "SessionChangedEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/components/schemas/Session"
+          }
+        },
+        "required": [
+          "seq",
+          "session"
+        ]
+      },
+      "SessionListResult": {
+        "type": "object",
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session"
+            }
+          }
+        },
+        "required": [
+          "sessions"
+        ]
+      },
+      "SessionResult": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/Session"
+          }
+        },
+        "required": [
+          "session"
+        ]
+      },
+      "SnapshotEvent": {
+        "type": "object",
+        "properties": {
+          "approvals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Approval"
+            }
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Run"
+            }
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session"
+            }
+          },
+          "terminals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Terminal"
+            }
+          }
+        },
+        "required": [
+          "seq",
+          "sessions",
+          "runs",
+          "approvals"
+        ]
+      },
+      "StepRun": {
+        "type": "object",
+        "properties": {
+          "advisor_model": {
+            "type": "string"
+          },
+          "agent": {
+            "type": "string"
+          },
+          "agent_session_id": {
+            "type": "string"
+          },
+          "deliverable": {
+            "type": "string"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "feedback": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "input": {
+            "type": "string"
+          },
+          "iteration": {
+            "type": "integer"
+          },
+          "log_path": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "permission_mode": {
+            "type": "string"
+          },
+          "prompt_rendered": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "step_kind": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "gate"
+            ]
+          },
+          "step_name": {
+            "type": "string"
+          },
+          "system_prompt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "step_id",
+          "step_name",
+          "step_kind",
+          "iteration",
+          "started_at"
+        ]
+      },
+      "StreamResult": {
+        "type": "object",
+        "properties": {
+          "stream": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "stream"
+        ]
+      },
+      "TasksChangedEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq"
+        ]
+      },
+      "Terminal": {
+        "type": "object",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "ended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "exit_code": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "size": {
+            "$ref": "#/components/schemas/TerminalSize"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "starting",
+              "working",
+              "idle",
+              "blocked",
+              "ended"
+            ]
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "task_number": {
+            "type": "integer"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "command",
+          "cwd",
+          "title",
+          "size",
+          "started_at"
+        ]
+      },
+      "TerminalChangedEvent": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer"
+          },
+          "terminal": {
+            "$ref": "#/components/schemas/Terminal"
+          }
+        },
+        "required": [
+          "seq",
+          "terminal"
+        ]
+      },
+      "TerminalSize": {
+        "type": "object",
+        "properties": {
+          "cols": {
+            "type": "integer"
+          },
+          "rows": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cols",
+          "rows"
+        ]
+      },
+      "TranscriptItem": {
+        "type": "object",
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "data": {},
+          "from": {
+            "$ref": "#/components/schemas/Actor"
+          },
+          "id": {
+            "type": "string"
+          },
+          "input": {},
+          "kind": {
+            "type": "string",
+            "enum": [
+              "user_message",
+              "agent_text",
+              "thinking",
+              "tool_call",
+              "tool_result",
+              "plan",
+              "usage",
+              "other"
+            ]
+          },
+          "output": {},
+          "text": {
+            "type": "string"
+          },
+          "tool_call_id": {
+            "type": "string"
+          },
+          "tool_name": {
+            "type": "string"
+          },
+          "unsaved": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "at"
+        ]
+      }
+    }
+  }
+}
