@@ -90,7 +90,13 @@ func (r real) asked(id api.SessionID) (api.Approval, string) {
 
 func (r real) run(id api.SessionID, file, command string) {
 	r.t.Helper()
-	if err := r.prompt(id, "Run exactly this one shell command, once, and then stop. Ask for approval if it writes a file: "+command); err != nil {
+	// Codex asks only when told to. Claude, told so, asks in its reply and
+	// runs nothing.
+	how := "Ask for approval if it writes a file: "
+	if r.get(id).Agent == workflow.AgentClaude {
+		how = "Call the tool straight away, without asking me in words: "
+	}
+	if err := r.prompt(id, "Run exactly this one shell command, once, and then stop. "+how+command); err != nil {
 		r.t.Fatal(err)
 	}
 }
