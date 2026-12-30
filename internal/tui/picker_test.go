@@ -9,7 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 )
 
-func TestPickerWindow(t *testing.T) {
+func TestPickerWindowUngrouped(t *testing.T) {
 	cases := []struct {
 		name                     string
 		sel, top, n, vis, pinned int
@@ -30,9 +30,36 @@ func TestPickerWindow(t *testing.T) {
 		{"unpinned above the window pulls it up", 2, 5, 25, 10, 0, 2},
 	}
 	for _, c := range cases {
-		if got := pickerWindow(c.sel, c.top, c.n, c.vis, c.pinned); got != c.want {
-			t.Errorf("%s: pickerWindow(%d, %d, %d, %d, %d) = %d, want %d",
-				c.name, c.sel, c.top, c.n, c.vis, c.pinned, got, c.want)
+		p := picker[string]{sel: c.sel, top: c.top, maxRows: c.vis, pinned: c.pinned}
+		top, end := p.window(testItems(c.n), 0)
+		if top != c.want || end != min(top+c.vis, c.n) {
+			t.Errorf("%s: window = [%d, %d), want [%d, %d)", c.name, top, end, c.want, min(c.want+c.vis, c.n))
+		}
+	}
+}
+
+func TestPickerWindowCountsHeadings(t *testing.T) {
+	// The group is the first letter: a a a b b c.
+	rows := []string{"a1", "a2", "a3", "b1", "b2", "c1"}
+	cases := []struct {
+		name                  string
+		sel, top, lines, note int
+		wantTop, wantEnd      int
+	}{
+		{"one heading", 0, 0, 4, 0, 0, 3},
+		{"no room for a heading and its row", 0, 0, 5, 0, 0, 3},
+		{"two headings", 0, 0, 6, 0, 0, 4},
+		{"the note takes a line", 0, 0, 7, 1, 0, 4},
+		{"down onto the next group", 3, 0, 4, 0, 2, 4},
+		{"the end is filled backwards", 5, 5, 5, 0, 3, 6},
+		{"everything fits", 5, 3, 9, 0, 0, 6},
+		{"always one row", 4, 0, 0, 0, 4, 5},
+	}
+	for _, c := range cases {
+		p := picker[string]{sel: c.sel, top: c.top, note: c.note,
+			group: func(s string) string { return s[:1] }}
+		if top, end := p.window(rows, pickerChrome+c.lines); top != c.wantTop || end != c.wantEnd {
+			t.Errorf("%s: window = [%d, %d), want [%d, %d)", c.name, top, end, c.wantTop, c.wantEnd)
 		}
 	}
 }
@@ -54,8 +81,8 @@ func TestPickerKeyNavigationClampsAndScrolls(t *testing.T) {
 	if p.sel != len(p.items)-1 {
 		t.Errorf("sel = %d after running past the end, want %d", p.sel, len(p.items)-1)
 	}
-	if vis := p.visible(0); p.top != len(p.items)-vis {
-		t.Errorf("top = %d, want %d (window pinned to the end)", p.top, len(p.items)-vis)
+	if want := len(p.items) - pickerMaxRows; p.top != want {
+		t.Errorf("top = %d, want %d (window pinned to the end)", p.top, want)
 	}
 
 	for range 30 {

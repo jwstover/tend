@@ -64,11 +64,18 @@ type picker[T any] struct {
 	// navigation, but are not filtered and carry no number (the session
 	// picker's "+ new session").
 	pinned int
+	// group names the heading a row belongs under (the link picker's repo);
+	// nil draws none. Pure. A heading is drawn above the first visible row
+	// and wherever the group changes; it is not a row, so it is never
+	// highlighted or numbered, but it does use up terminal height.
+	group func(T) string
 	// numbered draws the 1-9 row numbers and turns the digit shortcuts on.
 	numbered bool
 	// footer is 1 when the view draws a hint row under the list, so the
 	// height budget accounts for it.
 	footer int
+	// note is the same for a line between the filter prompt and the rows.
+	note int
 	// maxRows overrides pickerMaxRows.
 	maxRows int
 }
@@ -98,43 +105,60 @@ func (p picker[T]) at(idx int) (T, bool) {
 // current is the highlighted item.
 func (p picker[T]) current() (T, bool) { return p.at(p.sel) }
 
-// visible is how many item rows fit: maxRows, or fewer on a terminal too
-// short for that many plus the chrome. Before the first WindowSizeMsg the
-// height is 0 and only the cap applies.
-func (p picker[T]) visible(termHeight int) int {
-	n := p.maxRows
-	if n <= 0 {
-		n = pickerMaxRows
+// windowEnd is where a window starting at top ends: it holds at most
+// maxRows items, and no more lines (items plus group headings) than a short
+// terminal has left after the chrome, but always one item. Before the first
+// WindowSizeMsg the height is 0 and only the row cap applies.
+func (p picker[T]) windowEnd(rows []T, top, termHeight int) int {
+	limit := p.maxRows
+	if limit <= 0 {
+		limit = pickerMaxRows
 	}
-	if termHeight > 0 {
-		n = min(n, termHeight-pickerChrome-p.pinned-p.footer)
+	budget := termHeight - pickerChrome - p.pinned - p.footer - p.note
+	end, lines := top, 0
+	for end < len(rows) && end-top < limit {
+		lines++
+		if p.headed(rows, top, end) {
+			lines++
+		}
+		if termHeight > 0 && lines > budget && end > top {
+			break
+		}
+		end++
 	}
-	return max(n, 1)
+	return end
 }
 
-// pickerWindow returns where the scroll window over n matching items
-// starts so the highlight stays inside it: it moves only when the
-// highlight would leave it, and never past the end. Pure, so the view can
-// derive the same window the key handler stored - and re-clamp after a
-// resize with no key press.
-func pickerWindow(sel, top, n, vis, pinned int) int {
-	if i := sel - pinned; i >= 0 {
-		if i < top {
-			top = i
-		}
-		if i >= top+vis {
-			top = i - vis + 1
+// headed reports whether row i of a window starting at top has its group's
+// heading above it.
+func (p picker[T]) headed(rows []T, top, i int) bool {
+	return p.group != nil && (i == top || p.group(rows[i]) != p.group(rows[i-1]))
+}
+
+// window returns the half-open range of matching rows on screen. It moves
+// only when the highlight would leave it, and never past the end. It
+// changes nothing, so the view derives the same window the key handler
+// stored - and re-clamps after a resize with no key press.
+func (p picker[T]) window(rows []T, termHeight int) (top, end int) {
+	top = max(min(p.top, len(rows)-1), 0)
+	if i := min(p.sel-p.pinned, len(rows)-1); i >= 0 {
+		top = min(top, i)
+		for p.windowEnd(rows, top, termHeight) <= i {
+			top++
 		}
 	}
-	return max(min(top, n-vis), 0)
+	for top > 0 && p.windowEnd(rows, top-1, termHeight) == len(rows) {
+		top--
+	}
+	return top, p.windowEnd(rows, top, termHeight)
 }
 
 // scroll settles the highlight and the window after a move, a filter
 // change or an open with a non-zero sel.
 func (p *picker[T]) scroll(termHeight int) {
-	n := len(p.matches())
-	p.sel = max(min(p.sel, p.pinned+n-1), 0)
-	p.top = pickerWindow(p.sel, p.top, n, p.visible(termHeight), p.pinned)
+	rows := p.matches()
+	p.sel = max(min(p.sel, p.pinned+len(rows)-1), 0)
+	p.top, _ = p.window(rows, termHeight)
 }
 
 // key applies one key press. Anything that only moves the highlight or
@@ -165,10 +189,8 @@ func (p *picker[T]) key(msg tea.KeyPressMsg, termHeight int) (pickerAction, int)
 		return pickerNone, -1
 	}
 	if p.numbered && len(msg.Text) == 1 && msg.Text[0] >= '1' && msg.Text[0] <= '9' {
-		rows := p.matches()
-		vis := p.visible(termHeight)
-		top := pickerWindow(p.sel, p.top, len(rows), vis, p.pinned)
-		if i := top + int(msg.Text[0]-'1'); i < min(top+vis, len(rows)) {
+		top, end := p.window(p.matches(), termHeight)
+		if i := top + int(msg.Text[0]-'1'); i < end {
 			return pickerPick, p.pinned + i
 		}
 	}
@@ -239,7 +261,9 @@ type pickerView[T any] struct {
 	right string // right-aligned on the header row (dep picker's "esc closes")
 	// footer is a hint row under the list; set picker.footer non-empty
 	// with it so the height budget accounts for it.
-	footer  string
+	footer string
+	// note is a line under the filter prompt; set picker.note with it.
+	note    string
 	empty   string // plain text shown when items is empty
 	noMatch string // plain text shown when the filter matched nothing
 	// pinned renders a pinned row whole, gutter included.
@@ -250,9 +274,10 @@ type pickerView[T any] struct {
 	row func(it T, selected bool, w int) string
 }
 
-// render lays out the picker: the header (if any), the filter prompt, any
-// pinned rows, the matching item rows in their scroll window, an overflow
-// row when they don't all fit, and the footer (if any).
+// render lays out the picker: the header (if any), the filter prompt, the
+// note (if any), any pinned rows, the matching item rows in their scroll
+// window under their group headings, an overflow row when they don't all
+// fit, and the footer (if any).
 func (p picker[T]) render(s Styles, width, termHeight int, v pickerView[T]) string {
 	g := s.Glyphs
 	w := max(width, 20)
@@ -268,6 +293,10 @@ func (p picker[T]) render(s Styles, width, termHeight int, v pickerView[T]) stri
 		s.Accent.Bold(true).Render("❯ ") + s.Title.Render(p.query) + s.Accent.Render("▏"),
 	}
 
+	if v.note != "" {
+		body = append(body, v.note)
+	}
+
 	for i := 0; i < p.pinned; i++ {
 		body = append(body, v.pinned(i, p.sel == i, cw))
 	}
@@ -280,10 +309,11 @@ func (p picker[T]) render(s Styles, width, termHeight int, v pickerView[T]) stri
 		body = append(body, "  "+s.Muted.Render(v.noMatch))
 	}
 
-	vis := p.visible(termHeight)
-	top := pickerWindow(p.sel, p.top, len(rows), vis, p.pinned)
-	end := min(top+vis, len(rows))
+	top, end := p.window(rows, termHeight)
 	for i := top; i < end; i++ {
+		if p.headed(rows, top, i) {
+			body = append(body, s.Muted.Render(truncTail(p.group(rows[i]), cw, g.Ellipsis)))
+		}
 		selected := p.sel == p.pinned+i
 		prefix := "  "
 		if selected {
