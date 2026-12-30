@@ -141,8 +141,13 @@ var conventionalOutcomes = []string{OutcomeApprove, OutcomeReject}
 // a step no edge leads to never runs; a step nothing leaves ends the run,
 // which is only right for the last one; an outcome a prompt names has to
 // have an edge or finish_step will refuse it; a loop-back from an agent
-// step with no max_iterations can run forever; and a prompt that does not
-// render as a template fails the run at launch.
+// step with no max_iterations can run forever; a prompt that does not
+// render as a template fails the run at launch; and an agent step with no
+// permission mode runs under the user's own settings, where a tool call
+// they do not allow stops a run nobody is watching. That last rule is
+// advisory: such a step works when the user's settings already grant what
+// it needs, but the workflow then depends on that machine's settings, so
+// the validator still asks for the mode to be explicit.
 func Validate(steps []Step, edges []Edge) []Problem {
 	if len(steps) == 0 {
 		return []Problem{{Msg: "no steps"}}
@@ -206,6 +211,9 @@ func Validate(steps []Step, edges []Edge) []Problem {
 			add(st, "%s", msg)
 		}
 		if st.Kind == StepAgent {
+			if st.PermissionMode == "" {
+				add(st, "no permission mode: the step runs under your own settings, and a tool call they do not allow stops an unattended run; set a mode on the step")
+			}
 			if err := ValidatePrompt(st.PromptMD); err != nil {
 				add(st, "%v", err)
 			}

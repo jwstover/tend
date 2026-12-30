@@ -105,7 +105,8 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 		Description: "Get a workflow definition in full, by id or by name: its steps in authoring " +
 			"order with their prompts, settings and edges, a text preview of the graph, and the " +
 			"problems the authoring validator finds (unreachable steps, dead ends, outcomes a " +
-			"prompt names but no edge routes, unbounded loop-backs, templates that fail to render).",
+			"prompt names but no edge routes, unbounded loop-backs, templates that fail to render, " +
+			"agent steps with no permission mode).",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		WorkflowID *int64 `json:"workflow_id,omitempty" jsonschema:"the workflow id; give this or name"`
 		Name       string `json:"name,omitempty" jsonschema:"the workflow name, matched case-insensitively; give this or workflow_id"`
@@ -370,7 +371,8 @@ func registerWorkflowTools(srv *mcp.Server, store Store) {
 			"and {{.Subtasks}}, the task's sub-tasks with ID, Title, State, IsBlocked and DependsOn). " +
 			"The template must render or the write is refused, since a broken template fails " +
 			"every run at launch. Every outcome the prompt tells the agent to finish with " +
-			"needs an edge (add_workflow_edge), or finish_step will refuse it at run time.",
+			"needs an edge (add_workflow_edge), or finish_step will refuse it at run time. " +
+			"Definitions are read live: a live run uses the new prompt the next time it starts this step.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		StepID   int64  `json:"step_id" jsonschema:"the step id"`
 		PromptMD string `json:"prompt_md" jsonschema:"the new prompt template, replacing the existing one"`

@@ -67,17 +67,17 @@ func TestAgentDraftsReviewLoopWorkflowThroughTools(t *testing.T) {
 
 	implementPrompt := "Implement {{.Task.Title}}.\n\n{{if .Feedback}}Reviewer feedback: {{.Feedback}}{{else}}Context: {{.Input}}{{end}}"
 	callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
-		"workflow_id": wf.ID, "name": "implement", "prompt_md": implementPrompt, "model": "opus",
+		"workflow_id": wf.ID, "name": "implement", "prompt_md": implementPrompt, "model": "opus", "permission_mode": "acceptEdits",
 	})
 	callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
-		"workflow_id": wf.ID, "name": "review",
+		"workflow_id": wf.ID, "name": "review", "permission_mode": "acceptEdits",
 		"prompt_md": "Review the change described in {{.Input}}; finish with approve or reject.",
 	})
 	callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
 		"workflow_id": wf.ID, "name": "gate", "kind": "gate",
 	})
 	g := callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
-		"workflow_id": wf.ID, "name": "ship", "prompt_md": "Open a PR for {{.Input}}.",
+		"workflow_id": wf.ID, "name": "ship", "prompt_md": "Open a PR for {{.Input}}.", "permission_mode": "bypassPermissions",
 	})
 
 	if got := len(g.Steps); got != 4 {
@@ -539,17 +539,28 @@ func TestEmptyWorkflowReportsNoProblems(t *testing.T) {
 	}
 }
 
-// The validator does show up once there are steps: a review prompt naming
-// an outcome no edge routes is flagged, and routing it clears the flag.
+// The validator does show up once there are steps: an agent step added
+// with no permission mode is flagged until update_workflow_step gives it
+// one, and a review prompt naming an outcome no edge routes is flagged
+// until an edge routes it.
 func TestGraphProblemsFollowTheEdges(t *testing.T) {
 	store := newFakeStore(task.Task{ID: 1, Title: "bound"})
 	cs := dial(t, store, 1)
 	wf := callTool[workflowGraphOut](t, cs, "create_workflow", map[string]any{"name": "p"})
-	callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
+	g := callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
 		"workflow_id": wf.ID, "name": "implement", "prompt_md": "Build {{.Task.Title}}",
 	})
-	g := callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
-		"workflow_id": wf.ID, "name": "review", "prompt_md": "finish with approve or reject",
+	if len(g.Problems) != 1 || !strings.Contains(g.Problems[0], "implement: no permission mode") {
+		t.Fatalf("problems after a step with no permission mode = %v, want it flagged", g.Problems)
+	}
+	g = callTool[workflowGraphOut](t, cs, "update_workflow_step", map[string]any{
+		"step_id": stepNamed(t, g, "implement").ID, "permission_mode": "acceptEdits",
+	})
+	if len(g.Problems) != 0 {
+		t.Fatalf("problems after setting the permission mode = %v, want none", g.Problems)
+	}
+	g = callTool[workflowGraphOut](t, cs, "add_workflow_step", map[string]any{
+		"workflow_id": wf.ID, "name": "review", "prompt_md": "finish with approve or reject", "permission_mode": "acceptEdits",
 	})
 	if len(g.Problems) != 2 || !strings.Contains(g.Problems[0], `"approve"`) || !strings.Contains(g.Problems[1], `"reject"`) {
 		t.Fatalf("problems = %v, want review's unrouted approve and reject", g.Problems)
@@ -606,4 +617,58 @@ func TestAddWorkflowEdgeAcrossWorkflowsIsAnError(t *testing.T) {
 	}); !strings.Contains(msg, "not found") {
 		t.Errorf("edge to an unknown step = %q, want not found", msg)
 	}
+}
+
+// A session tend did not launch runs `tend mcp` with no task: it can still
+// list workflows and change a step's prompt, and a live run's next step
+// run reads that prompt, since the runner reads the step when it starts it.
+func TestUnboundSessionAuthorsWorkflows(t *testing.T) {
+	store := newFakeStore()
+	seedStepRun(store)
+	cs := dial(t, store, 0)
+
+	names := toolNames(t, cs)
+	for _, want := range []string{"list_workflows", "set_step_prompt", "list_projects", "get_task", "create_task"} {
+		if !names[want] {
+			t.Errorf("unbound session lacks tool %q", want)
+		}
+	}
+
+	callTool[workflowsOut](t, cs, "list_workflows", map[string]any{})
+	g := callTool[workflowGraphOut](t, cs, "set_step_prompt", map[string]any{
+		"step_id": 10, "prompt_md": "Fixed prompt for {{.Task.Title}}",
+	})
+	if got := stepNamed(t, g, "implement").PromptMD; got != "Fixed prompt for {{.Task.Title}}" {
+		t.Errorf("prompt after set_step_prompt = %q", got)
+	}
+	if store.steps[10].PromptMD != "Fixed prompt for {{.Task.Title}}" {
+		t.Errorf("stored prompt = %q", store.steps[10].PromptMD)
+	}
+}
+
+// Tools that default to the bound task refuse clearly when there is none,
+// and work once the task is named.
+func TestUnboundSessionRefusesBoundTaskDefaults(t *testing.T) {
+	store := newFakeStore(task.Task{ID: 5, Title: "other"})
+	cs := dial(t, store, 0)
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"get_current_task", map[string]any{}},
+		{"set_task_state", map[string]any{"state": "doing"}},
+		{"append_task_body", map[string]any{"text": "x"}},
+		{"create_subtask", map[string]any{"title": "x"}},
+	} {
+		if msg := callToolErr(t, cs, tc.tool, tc.args); !strings.Contains(msg, "not bound to a task") {
+			t.Errorf("%s error = %q, want a not-bound message", tc.tool, msg)
+		}
+	}
+
+	got := callTool[taskOut](t, cs, "set_task_state", map[string]any{"state": "doing", "task_id": 5})
+	if got.State != "doing" {
+		t.Errorf("set_task_state with task_id: state = %q", got.State)
+	}
+	callTool[taskOut](t, cs, "create_task", map[string]any{"title": "new"})
 }
