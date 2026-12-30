@@ -582,8 +582,13 @@ func TestRandomKillsRunNoStepTwice(t *testing.T) {
 	each(t, func(t *testing.T, e *env) {
 		e.start()
 		id := e.run([2]string{"a", "A SLEEP=1"}, [2]string{"b", "B"}, [2]string{"c", "C SLEEP=1"}, [2]string{"d", "D"})
-		for kills := 0; e.get(id).State != workflow.RunDone; kills++ {
-			if st := e.get(id); st.State.Terminal() {
+		for kills := 0; ; kills++ {
+			// Read once: it may end at any moment.
+			st := e.get(id)
+			if st.State == workflow.RunDone {
+				break
+			}
+			if st.State.Terminal() {
 				t.Fatalf("run %s: %s", st.State, st.Error)
 			}
 			// Longer each time, so that it ends without systemd too.
