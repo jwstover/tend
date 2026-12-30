@@ -39,7 +39,7 @@ func main() {
 	openTask := func(ctx context.Context, dbPath string) (cli.TaskStore, error) {
 		return store.Open(ctx, dbPath)
 	}
-	runTUI := func(ctx context.Context, dbPath string) error {
+	runTUI := func(ctx context.Context, dbPath string, projectID *int64) error {
 		s, err := store.Open(ctx, dbPath)
 		if err != nil {
 			return err
@@ -53,7 +53,7 @@ func main() {
 			defer w.Close()
 			watcher = w
 		}
-		return tui.Run(ctx, s, watcher, dbPath)
+		return tui.Run(ctx, s, watcher, dbPath, projectID)
 	}
 	runDaemon := func(ctx context.Context, dbPath string) error {
 		// The database's path is known once the daemon has resolved it.

@@ -50,8 +50,9 @@ type Store interface {
 type StoreFactory func(ctx context.Context, dbPath string) (Store, error)
 
 // TUIRunner launches the TUI against the database at dbPath and blocks
-// until it exits. main wires it so cli never imports the tui package.
-type TUIRunner func(ctx context.Context, dbPath string) error
+// until it exits. projectID is the project to open on; nil restores the one
+// last selected. main wires it so cli never imports the tui package.
+type TUIRunner func(ctx context.Context, dbPath string, projectID *int64) error
 
 // DaemonRunner serves the daemon of the database at dbPath until ctx ends or
 // a client stops it. main wires it, as with TUIRunner.
@@ -63,8 +64,11 @@ func Execute(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, openW
 }
 
 func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, openWorkflow WorkflowStoreFactory, openSchedule ScheduleStoreFactory, openTask TaskStoreFactory, runDaemon DaemonRunner) *cobra.Command {
-	var dbPath string
+	var dbPath, projectName string
 
+	openHere := func(ctx context.Context) (Store, error) {
+		return open(ctx, resolveDBPath(dbPath))
+	}
 	root := &cobra.Command{
 		Use:           "tend",
 		Short:         "tend is a terminal-native personal task tracker",
@@ -72,16 +76,27 @@ func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, op
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runTUI(cmd.Context(), resolveDBPath(dbPath))
+			var projectID *int64
+			// Changed, not non-empty: a blank name is an error, not
+			// the same as leaving the flag out.
+			if cmd.Flags().Changed("project") {
+				id, err := startupProject(cmd.Context(), openHere, projectName)
+				if err != nil {
+					return err
+				}
+				projectID = &id
+			}
+			return runTUI(cmd.Context(), resolveDBPath(dbPath), projectID)
 		},
 	}
 	root.PersistentFlags().StringVar(&dbPath, "db", "",
 		"path to the SQLite database (default $TEND_DB, then "+
 			"$XDG_DATA_HOME/tend/tend.db)")
+	// Not persistent: add and ls have a --project of their own, and it means
+	// nothing to the other commands.
+	root.Flags().StringVarP(&projectName, "project", "p", "",
+		"open the TUI on a named project instead of the last selected one")
 
-	openHere := func(ctx context.Context) (Store, error) {
-		return open(ctx, resolveDBPath(dbPath))
-	}
 	openMCPHere := func(ctx context.Context) (mcpserver.Store, error) {
 		return openMCP(ctx, resolveDBPath(dbPath))
 	}
@@ -121,6 +136,21 @@ func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, op
 		},
 	})
 	return root
+}
+
+// startupProject resolves the project the TUI was asked to open on. The
+// store is closed again before the TUI opens its own.
+func startupProject(ctx context.Context, open func(context.Context) (Store, error), name string) (int64, error) {
+	s, err := open(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer s.Close()
+	p, err := resolveProject(ctx, s, name)
+	if err != nil {
+		return 0, err
+	}
+	return p.ID, nil
 }
 
 // resolveDBPath picks the database location: --db flag, then TEND_DB, then

@@ -194,3 +194,56 @@ func TestDroppedLoadRunsTheDeferredReload(t *testing.T) {
 	}
 	wantTasks(t, m, "in alpha")
 }
+
+// `tend --project beta` while alpha is the stored project.
+func TestStartupProjectOverridesTheStoredOne(t *testing.T) {
+	s, alpha, beta := scopedStore(t)
+	ctx := context.Background()
+	if err := s.SetActiveProject(ctx, alpha.ID); err != nil {
+		t.Fatal(err)
+	}
+	a := unstartedApp(s)
+	a.startProject = &beta.ID
+	m := drive(t, a, a.Init()())
+	wantTasks(t, m, "in beta")
+	if p, ok := m.(app).selectedProject(); !ok || p.ID != beta.ID {
+		t.Errorf("selected %q, want beta", p.Name)
+	}
+	if got, err := s.ActiveProjectID(ctx); err != nil || got != alpha.ID {
+		t.Errorf("stored project = #%d, %v; want it left at #%d", got, err, alpha.ID)
+	}
+
+	// It is where the TUI opens, not a pin: a later reload keeps whatever
+	// has been selected since.
+	m = drive(t, m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	m = focusProjectRow(t, m, "alpha")
+	m = drive(t, m, m.(app).loadProjects()())
+	wantTasks(t, m, "in alpha")
+}
+
+// Unsorted opens on All when it is merely the stored default, but not when
+// it was asked for.
+func TestStartupProjectUnsortedIsNotAll(t *testing.T) {
+	s, _, _ := scopedStore(t)
+	if _, err := s.AddTask(context.Background(), "loose"); err != nil {
+		t.Fatal(err)
+	}
+	id := int64(task.DefaultProjectID)
+	a := unstartedApp(s)
+	a.startProject = &id
+	wantTasks(t, drive(t, a, a.Init()()), "loose")
+}
+
+func TestStartupProjectCanBeArchived(t *testing.T) {
+	s, _, beta := scopedStore(t)
+	if err := s.SetProjectArchived(context.Background(), beta.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	a := unstartedApp(s)
+	a.startProject = &beta.ID
+	m := drive(t, a, a.Init()())
+	wantTasks(t, m, "in beta")
+	if p, ok := m.(app).selectedProject(); !ok || p.ID != beta.ID {
+		t.Errorf("selected %q, want the archived beta", p.Name)
+	}
+}
