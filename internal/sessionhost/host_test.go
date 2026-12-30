@@ -525,7 +525,7 @@ func TestKillingTheDaemon(t *testing.T) {
 		go func() { cut <- r.call(api.MethodSessionStart, start, nil) }()
 		r.eventually("the handshake", func() bool { return len(r.did("initialize.txt")) == 1 })
 		r.kill()
-		_ = <-cut
+		<-cut //nolint:errcheck // only waits for it to end
 		r.revive()
 		var out api.SessionResult
 		r.must(api.MethodSessionStart, start, &out)

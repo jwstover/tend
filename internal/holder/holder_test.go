@@ -308,7 +308,7 @@ func TestRandomKills(t *testing.T) {
 				break
 			}
 			_ = d.Process.Kill()
-			_ = <-done
+			<-done //nolint:errcheck // only waits for it to end
 			kills++
 			if rand.IntN(3) == 0 { // a daemon that died halfway through writing a line
 				c, err := net.Dial("unix", h.spec.Socket)
