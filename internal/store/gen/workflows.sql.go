@@ -122,7 +122,7 @@ VALUES (
   ?3,
   COALESCE((SELECT MAX(sort_order) + 1 FROM workflow_steps WHERE workflow_id = ?1), 0)
 )
-RETURNING id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model
+RETURNING id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model, agent
 `
 
 type CreateStepParams struct {
@@ -147,14 +147,15 @@ func (q *Queries) CreateStep(ctx context.Context, arg CreateStepParams) (Workflo
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AdvisorModel,
+		&i.Agent,
 	)
 	return i, err
 }
 
 const createStepFull = `-- name: CreateStepFull :one
-INSERT INTO workflow_steps (workflow_id, name, kind, prompt_md, model, permission_mode, advisor_model, sort_order)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-RETURNING id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model
+INSERT INTO workflow_steps (workflow_id, name, kind, prompt_md, model, permission_mode, advisor_model, sort_order, agent)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+RETURNING id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model, agent
 `
 
 type CreateStepFullParams struct {
@@ -166,6 +167,7 @@ type CreateStepFullParams struct {
 	PermissionMode string
 	AdvisorModel   string
 	SortOrder      int64
+	Agent          string
 }
 
 // Used by Store.DuplicateWorkflow to copy a step wholesale, sort_order
@@ -180,6 +182,7 @@ func (q *Queries) CreateStepFull(ctx context.Context, arg CreateStepFullParams) 
 		arg.PermissionMode,
 		arg.AdvisorModel,
 		arg.SortOrder,
+		arg.Agent,
 	)
 	var i WorkflowStep
 	err := row.Scan(
@@ -194,12 +197,13 @@ func (q *Queries) CreateStepFull(ctx context.Context, arg CreateStepFullParams) 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AdvisorModel,
+		&i.Agent,
 	)
 	return i, err
 }
 
 const createStepRun = `-- name: CreateStepRun :one
-INSERT INTO workflow_step_runs (run_id, step_id, iteration, session_external_id, prompt_rendered, system_prompt, model, permission_mode, advisor_model, input, feedback)
+INSERT INTO workflow_step_runs (run_id, step_id, iteration, session_external_id, prompt_rendered, system_prompt, model, permission_mode, advisor_model, input, feedback, agent)
 VALUES (
   ?1,
   ?2,
@@ -211,9 +215,10 @@ VALUES (
   ?7,
   ?8,
   ?9,
-  ?10
+  ?10,
+  ?11
 )
-RETURNING id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
+RETURNING id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, agent
 `
 
 type CreateStepRunParams struct {
@@ -227,6 +232,7 @@ type CreateStepRunParams struct {
 	AdvisorModel      string
 	Input             string
 	Feedback          string
+	Agent             string
 }
 
 // iteration is derived here rather than passed in, so a runner can never
@@ -244,6 +250,7 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		arg.AdvisorModel,
 		arg.Input,
 		arg.Feedback,
+		arg.Agent,
 	)
 	var i WorkflowStepRun
 	err := row.Scan(
@@ -268,6 +275,7 @@ func (q *Queries) CreateStepRun(ctx context.Context, arg CreateStepRunParams) (W
 		&i.OutputTokens,
 		&i.CacheCreationTokens,
 		&i.CacheReadTokens,
+		&i.Agent,
 	)
 	return i, err
 }
@@ -402,7 +410,7 @@ func (q *Queries) GetRun(ctx context.Context, id int64) (WorkflowRun, error) {
 }
 
 const getStep = `-- name: GetStep :one
-SELECT id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model
+SELECT id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model, agent
 FROM workflow_steps
 WHERE id = ?
 `
@@ -422,12 +430,13 @@ func (q *Queries) GetStep(ctx context.Context, id int64) (WorkflowStep, error) {
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.AdvisorModel,
+		&i.Agent,
 	)
 	return i, err
 }
 
 const getStepRun = `-- name: GetStepRun :one
-SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
+SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, agent
 FROM workflow_step_runs
 WHERE id = ?
 `
@@ -457,6 +466,7 @@ func (q *Queries) GetStepRun(ctx context.Context, id int64) (WorkflowStepRun, er
 		&i.OutputTokens,
 		&i.CacheCreationTokens,
 		&i.CacheReadTokens,
+		&i.Agent,
 	)
 	return i, err
 }
@@ -812,7 +822,7 @@ func (q *Queries) ListStepRunEvents(ctx context.Context, stepRunID int64) ([]Wor
 }
 
 const listStepRunsForRun = `-- name: ListStepRunsForRun :many
-SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens
+SELECT id, run_id, step_id, iteration, session_external_id, prompt_rendered, model, permission_mode, input, outcome, deliverable, log_path, started_at, ended_at, feedback, system_prompt, advisor_model, input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, agent
 FROM workflow_step_runs
 WHERE run_id = ?
 ORDER BY started_at, id
@@ -849,6 +859,7 @@ func (q *Queries) ListStepRunsForRun(ctx context.Context, runID int64) ([]Workfl
 			&i.OutputTokens,
 			&i.CacheCreationTokens,
 			&i.CacheReadTokens,
+			&i.Agent,
 		); err != nil {
 			return nil, err
 		}
@@ -864,7 +875,7 @@ func (q *Queries) ListStepRunsForRun(ctx context.Context, runID int64) ([]Workfl
 }
 
 const listSteps = `-- name: ListSteps :many
-SELECT id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model
+SELECT id, workflow_id, name, kind, prompt_md, model, permission_mode, sort_order, created_at, updated_at, advisor_model, agent
 FROM workflow_steps
 WHERE workflow_id = ?
 ORDER BY sort_order, id
@@ -891,6 +902,7 @@ func (q *Queries) ListSteps(ctx context.Context, workflowID int64) ([]WorkflowSt
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.AdvisorModel,
+			&i.Agent,
 		); err != nil {
 			return nil, err
 		}
@@ -1093,6 +1105,23 @@ func (q *Queries) SetStepAdvisorModel(ctx context.Context, arg SetStepAdvisorMod
 	return err
 }
 
+const setStepAgent = `-- name: SetStepAgent :exec
+UPDATE workflow_steps
+SET agent      = ?,
+    updated_at = datetime('now')
+WHERE id = ?
+`
+
+type SetStepAgentParams struct {
+	Agent string
+	ID    int64
+}
+
+func (q *Queries) SetStepAgent(ctx context.Context, arg SetStepAgentParams) error {
+	_, err := q.db.ExecContext(ctx, setStepAgent, arg.Agent, arg.ID)
+	return err
+}
+
 const setStepKind = `-- name: SetStepKind :exec
 UPDATE workflow_steps
 SET kind       = ?,
@@ -1197,7 +1226,8 @@ const setStepRunSettings = `-- name: SetStepRunSettings :exec
 UPDATE workflow_step_runs
 SET model           = ?,
     permission_mode = ?,
-    advisor_model   = ?
+    advisor_model   = ?,
+    agent           = ?
 WHERE id = ?
 `
 
@@ -1205,6 +1235,7 @@ type SetStepRunSettingsParams struct {
 	Model          string
 	PermissionMode string
 	AdvisorModel   string
+	Agent          string
 	ID             int64
 }
 
@@ -1216,6 +1247,7 @@ func (q *Queries) SetStepRunSettings(ctx context.Context, arg SetStepRunSettings
 		arg.Model,
 		arg.PermissionMode,
 		arg.AdvisorModel,
+		arg.Agent,
 		arg.ID,
 	)
 	return err
@@ -1295,6 +1327,7 @@ SET name            = ?,
     model           = ?,
     permission_mode = ?,
     advisor_model   = ?,
+    agent           = ?,
     updated_at      = datetime('now')
 WHERE id = ?
 `
@@ -1306,6 +1339,7 @@ type UpdateStepParams struct {
 	Model          string
 	PermissionMode string
 	AdvisorModel   string
+	Agent          string
 	ID             int64
 }
 
@@ -1317,6 +1351,7 @@ func (q *Queries) UpdateStep(ctx context.Context, arg UpdateStepParams) error {
 		arg.Model,
 		arg.PermissionMode,
 		arg.AdvisorModel,
+		arg.Agent,
 		arg.ID,
 	)
 	return err

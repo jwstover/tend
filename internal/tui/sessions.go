@@ -28,20 +28,16 @@ func (a app) loadSessionsForPicker(t task.Task) tea.Cmd {
 	}
 }
 
-// openSessionPicker arms the picker with a task's sessions. With none yet,
-// there's nothing to choose between, so it skips straight to the cwd
-// prompt for a new session — the same skip-the-picker-when-there's-only-
-// one-option move resolveURLs makes for a single link.
+// openSessionPicker arms the picker with a task's sessions. Its two pinned
+// rows start a new one, a chat session first and a tmux session second, so
+// it opens even for a task with none.
 func (a *app) openSessionPicker(msg sessionsForPickerMsg) tea.Cmd {
 	a.sessionsCache[msg.taskID] = msg.sessions
-	if len(msg.sessions) == 0 {
-		return a.openSessionCwdPrompt(msg.taskID, msg.label, a.defaultCwd(msg.sessions, msg.projectID))
-	}
 	a.sessionPickerTaskID = msg.taskID
 	a.sessionPickerProjectID = msg.projectID
 	a.sessionPickerLabel = msg.label
 	a.sessionPicker = picker[task.Session]{
-		open: true, items: msg.sessions, numbered: true, pinned: 1, maxRows: 10,
+		open: true, items: msg.sessions, numbered: true, pinned: 2, maxRows: 10,
 		label: func(s task.Session) string { return s.Label },
 	}
 	return nil
@@ -103,41 +99,39 @@ func (a app) handleSessionPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return a, nil
 }
 
-// chooseSessionPickerRow acts on a picker row: 0 (the pinned row) launches
-// a new session, anything else resumes the matching session at that index.
-// The new session's default cwd comes from every session the task has, not
-// the filtered ones — the filter narrows what to resume, not where the
-// task has been worked on.
+// chooseSessionPickerRow acts on a picker row: 0 starts a chat session, 1
+// a tmux one (the pinned rows), anything else opens the matching session at
+// that index. A new session's default cwd comes from every session the task
+// has, not the filtered ones — the filter narrows what to resume, not where
+// the task has been worked on.
 func (a app) chooseSessionPickerRow(row int) (tea.Model, tea.Cmd) {
 	taskID, projectID := a.sessionPickerTaskID, a.sessionPickerProjectID
 	label, sessions := a.sessionPickerLabel, a.sessionPicker.items
 	sess, ok := a.sessionPicker.at(row)
 	a.closeSessionPicker()
-	if row == 0 {
+	switch {
+	case row == 0:
+		a.openAgentPicker(taskID, label, a.defaultCwd(sessions, projectID))
+		return a, nil
+	case row == 1:
 		return a, a.openSessionCwdPrompt(taskID, label, a.defaultCwd(sessions, projectID))
-	}
-	if ok {
+	case ok:
 		return a, a.resumeGuardedCmd(sess)
 	}
 	return a, nil
 }
 
-// resumeGuardedCmd is resumeSessionCmd behind the takeover guard: a
-// session that ran a workflow step is refused while its run is live and
-// not paused, since the runner still owns that transcript and a second
-// claude on it -- interactive on top of headless -- is exactly the
-// hazard tmux-backed backgrounding exists to avoid. Pausing the run
-// (`p` in the run view) is what hands the session over; the flash says
-// so. An ordinary session, or a step session of an ended run, resumes as
-// before. A step session of a paused run whose step is still unfinished
-// is a takeover (takeover.go): the resume waits for the runner to let
-// go and the takeover picker opens on return, exactly as `t` in the run
-// view does. The check is a store read, so it runs as a Cmd and the
-// resume follows inside it.
+// resumeGuardedCmd is resumeSessionCmd behind the takeover guard. A step's
+// conversation opens in the chat view, where the daemon refuses a prompt
+// while its run is running it; on a paused run whose step is unfinished that
+// is a takeover (takeover.go). A step `claude -p` ran is refused while its
+// run is live and not paused, since something may still be writing its
+// transcript. An ordinary session resumes as it always did. The check is a
+// store read, so it runs as a Cmd and the resume follows inside it.
 func (a app) resumeGuardedCmd(sess task.Session) tea.Cmd {
 	if sess.StepRunID == nil {
 		return func() tea.Msg {
-			return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), "", takeoverRef{})()
+			return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), "")()
 		}
 	}
 	stepRunID := *sess.StepRunID
@@ -150,20 +144,27 @@ func (a app) resumeGuardedCmd(sess task.Session) tea.Cmd {
 		if err != nil {
 			return errMsg{err}
 		}
-		if !run.State.Terminal() && run.State != workflow.RunPaused {
-			return statusMsg{isErr: true, text: fmt.Sprintf(
-				"session belongs to run %d, which is %s — pause the run first (v, then p) to take it over",
-				run.ID, run.State)}
-		}
 		if run.State == workflow.RunPaused && !sr.Finished() {
 			if err := a.waitRunnerGone(run); err != nil {
 				return statusMsg{isErr: true, text: err.Error()}
 			}
-			return takeoverResume(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel, takeoverRef{runID: run.ID, stepRunID: sr.ID})()
+			return a.openTakeover(sess, takeoverRef{runID: run.ID, stepRunID: sr.ID})
 		}
-		return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel, takeoverRef{})()
+		if sess.Agent == "" && !run.State.Terminal() && run.State != workflow.RunPaused {
+			return statusMsg{isErr: true, text: fmt.Sprintf(
+				"session belongs to run %d, which is %s — pause the run first (v, then p) to take it over",
+				run.ID, run.State)}
+		}
+		return resumeSessionCmd(sess, a.dbPath, a.sessionBriefPrompt(sess.TaskID), sr.AdvisorModel)()
 	}
 }
+
+// checkInstalled is agent.CheckInstalled behind a seam, for the same
+// reason runRecap is one: the launch path fires from the Update loop the
+// tests drive, and this repo's own dev machine has claude installed while
+// CI does not, so a direct call would make the tests' outcome depend on
+// the host.
+var checkInstalled = agent.CheckInstalled
 
 // sessionBriefPrompt assembles the system prompt block an interactive
 // session on taskID starts with (task.SessionSystemPrompt): the task, its
@@ -304,6 +305,22 @@ func (a app) abandonLaunchCmd(msg sessionFinishedMsg, status flash) tea.Cmd {
 	})
 }
 
+// openChatMsg opens the chat view on a session the daemon runs, which has
+// no terminal to join.
+type openChatMsg struct{ sess task.Session }
+
+// sessionKind tells the two kinds of session apart in a list: a chat
+// session names its agent.
+func sessionKind(sess task.Session) string {
+	switch {
+	case sess.Agent != "":
+		return "chat · " + sess.Agent
+	case sess.Host != "":
+		return sess.Host
+	}
+	return "tmux"
+}
+
 // resumeSessionCmd reopens an existing session in its stored directory.
 // It snapshots the transcript's current line count before handing off
 // the terminal — recorded on the resulting msg as `since` — so a later
@@ -335,11 +352,16 @@ func (a app) abandonLaunchCmd(msg sessionFinishedMsg, status flash) tea.Cmd {
 // systemPrompt it only matters for the fresh-process path, since an
 // already-running session (the attach branch) keeps whatever it was
 // launched with.
-func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel string, ref takeoverRef) tea.Cmd {
+func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel string) tea.Cmd {
 	if sess.Host != "" {
 		// Its terminal is the host's: a resume here would be a second
 		// claude on the same transcript.
 		return statusCmd(flash{text: hostedText(sess)})
+	}
+	if sess.Agent != "" {
+		// Its conversation is the daemon's: a claude here would be a
+		// second one on the same transcript, and Codex is not claude.
+		return func() tea.Msg { return openChatMsg{sess} }
 	}
 	if err := agent.CheckInstalled(); err != nil {
 		return errCmd(err)
@@ -391,7 +413,6 @@ func resumeSessionCmd(sess task.Session, dbPath, systemPrompt, advisorModel stri
 			externalID:   sess.ExternalID,
 			since:        since,
 			backgrounded: bg,
-			takeover:     ref,
 			err:          err,
 		}
 	})
@@ -736,17 +757,20 @@ func (a app) sessionPickerView() string {
 	now := time.Now()
 	return a.sessionPicker.render(s, a.width, a.height, pickerView[task.Session]{
 		icon:  s.Accent.Bold(true).Render("⚡ "),
-		title: s.Title.Render("claude sessions — "),
+		title: s.Title.Render("sessions — "),
 		hint:  s.Muted.Render("type to filter · ⏎ or a digit picks"),
 		pinned: func(i int, selected bool, w int) string {
-			label := s.Accent.Render("+ new session")
-			if selected {
-				return s.SelBar.Render(g.SelBar+" ") + "  " + label
+			text := "+ new chat session"
+			if i == 1 {
+				text = "+ new tmux session"
 			}
-			return "    " + s.Dimmed.Render("+ new session")
+			if selected {
+				return s.SelBar.Render(g.SelBar+" ") + "  " + s.Accent.Render(text)
+			}
+			return "    " + s.Dimmed.Render(text)
 		},
 		row: func(sess task.Session, selected bool, w int) string {
-			age := relTime(sess.LastActiveAt, now)
+			age := sessionKind(sess) + " · " + relTime(sess.LastActiveAt, now)
 			mark, markStyle := sessionStatusCell(s, sess.Status)
 			st := markStyle.Render(mark) + " "
 			if selected {

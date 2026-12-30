@@ -47,6 +47,9 @@ import (
 // runSummary is one run as the detail pane and picker show it: the row
 // plus the names and liveness facts that need extra reads to know.
 type runSummary struct {
+	// asking is that its current step is waiting for a permission.
+	asking bool
+
 	run      workflow.Run
 	workflow string            // the workflow's name; "" if it could not be read
 	step     string            // the current step's name; "" before the first step
@@ -66,6 +69,31 @@ type runSummary struct {
 
 // live reports whether the run is in a non-terminal state.
 func (r runSummary) live() bool { return !r.run.State.Terminal() }
+
+// shown is the state the run is drawn in: a running step that is asking for
+// a permission waits for the user as a gate does.
+func (r runSummary) shown() workflow.RunState {
+	if r.asking && r.run.State == workflow.RunRunning {
+		return workflow.RunWaitingReview
+	}
+	return r.run.State
+}
+
+// asking reports that the watched run's current step is waiting for a
+// permission.
+func (rv runView) asking() bool {
+	cur, ok := rv.current()
+	return ok && rv.run.State == workflow.RunRunning && rv.sessions[cur.ID].Status == task.SessionBlocked
+}
+
+// stateText is what the watched run is said to be doing, and the state its
+// glyph is drawn from.
+func (rv runView) stateText() (string, workflow.RunState) {
+	if rv.asking() {
+		return "waiting for permission", workflow.RunWaitingReview
+	}
+	return string(rv.run.State), rv.run.State
+}
 
 // runnerAlive asks tmux whether a run's runner session exists -- the same
 // seam sessionAlive is for interactive sessions, and a package-level var
@@ -110,6 +138,11 @@ func (a app) summarizeRuns(ctx context.Context, runs []workflow.Run) []runSummar
 		}
 		if run.State == workflow.RunRunning || run.State == workflow.RunWaitingReview {
 			s.runnerGone = runnerGone(run)
+		}
+		if s.stepRun != nil && run.State == workflow.RunRunning {
+			if sess, ok, err := a.stepSession(run.TaskID, s.stepRun.ID); err == nil && ok {
+				s.asking = sess.Status == task.SessionBlocked
+			}
 		}
 		out = append(out, s)
 	}
@@ -248,6 +281,11 @@ const (
 // other runs beside it, its step runs, which one is selected, and the
 // selected step's log.
 type runView struct {
+	// sessions is each step run's session, and chat follows the selected
+	// one's conversation.
+	sessions map[int64]task.Session
+	chat     chatPreview
+
 	runID     int64
 	run       workflow.Run
 	workflow  string
@@ -320,6 +358,44 @@ func (rv runView) selected() (workflow.StepRun, bool) {
 	return rv.stepRuns[rv.cursor], true
 }
 
+// chatSession is the selected step run's session when the daemon runs it, so
+// it has a conversation to show; the zero Session otherwise.
+func (rv runView) chatSession() task.Session {
+	sr, ok := rv.selected()
+	if !ok {
+		return task.Session{}
+	}
+	if sess := rv.sessions[sr.ID]; sess.Agent != "" {
+		return sess
+	}
+	return task.Session{}
+}
+
+// syncRunChat follows the conversation of the step the log pane shows.
+func (a *app) syncRunChat() tea.Cmd {
+	var sess task.Session
+	if a.mode == modeRun && !a.rv.raw {
+		sess = a.rv.chatSession()
+	}
+	return a.followPreview(&a.rv.chat, sess.ID, sess.Holder)
+}
+
+// hasStepSession reports whether the selected step run has a session.
+func (a app) hasStepSession() bool {
+	sr, ok := a.rv.selected()
+	if !ok {
+		return false
+	}
+	_, ok = a.rv.sessions[sr.ID]
+	return ok
+}
+
+// openStepChat is ⏎: the selected step's session, as `r` would open it.
+func (a *app) openStepChat() tea.Cmd {
+	sr, _ := a.rv.selected()
+	return a.resumeGuardedCmd(a.rv.sessions[sr.ID])
+}
+
 // openRunView switches into the view on run and loads it, remembering
 // which view to go back to: the agents view, or the list.
 func (a *app) openRunView(run workflow.Run) tea.Cmd {
@@ -350,6 +426,8 @@ func (a *app) switchRun(run workflow.Run) tea.Cmd {
 	a.rv.runnerGone = false
 	a.rv.log.follow.close()
 	a.rv.log = runLog{}
+	a.rv.chat.follow.stop()
+	a.rv.chat, a.rv.sessions = chatPreview{}, nil
 	a.rv.dp.Reset(run.TaskID)
 	a.renderRunLog()
 	return tea.Batch(a.loadRunView(run.ID), a.runDiffLoad())
@@ -389,6 +467,8 @@ func (a *app) handleRunDiffKey(msg tea.KeyPressMsg) (tea.Cmd, bool) {
 // leaveRunView returns to the view `v` was pressed in.
 func (a *app) leaveRunView() tea.Cmd {
 	a.cancelPending = false
+	a.rv.chat.follow.stop()
+	a.rv.chat = chatPreview{}
 	if a.rvBack == modeAgents {
 		a.startAgents()
 		return a.loadAgentSessions()
@@ -444,6 +524,14 @@ func (a app) loadRunView(runID int64) tea.Cmd {
 				}
 			}
 		}
+		if sessions, err := a.store.ListSessionsForTask(a.ctx, run.TaskID); err == nil {
+			msg.sessions = map[int64]task.Session{}
+			for _, sr := range msg.stepRuns {
+				if sess, ok := pickStepSession(sessions, sr.ID); ok {
+					msg.sessions[sr.ID] = sess
+				}
+			}
+		}
 		if run.State == workflow.RunRunning || run.State == workflow.RunWaitingReview {
 			msg.runnerGone = runnerGone(run)
 		}
@@ -461,6 +549,9 @@ func (a *app) applyRunView(msg runViewLoadedMsg) tea.Cmd {
 	rv.run, rv.workflow, rv.stepRuns = msg.run, msg.workflow, msg.stepRuns
 	rv.stepNames, rv.stepKinds, rv.stepOutcomes = msg.stepNames, msg.stepKinds, msg.stepOutcomes
 	rv.runnerGone = msg.runnerGone
+	if msg.sessions != nil {
+		rv.sessions = msg.sessions
+	}
 	if msg.runs != nil {
 		rv.runs = msg.runs
 	}
@@ -481,6 +572,16 @@ func (a *app) applyRunView(msg runViewLoadedMsg) tea.Cmd {
 // when it is the step already shown, from the start otherwise. A gate
 // has no log, and the pane says so instead.
 func (a *app) loadSelectedLog() tea.Cmd {
+	chat := a.syncRunChat()
+	log := a.loadSelectedLogFile()
+	if chat != nil {
+		a.renderRunLog()
+	}
+	return tea.Batch(chat, log)
+}
+
+// loadSelectedLogFile is the part of it that reads the log itself.
+func (a *app) loadSelectedLogFile() tea.Cmd {
 	sr, ok := a.rv.selected()
 	if !ok {
 		a.rv.log.follow.close()
@@ -650,7 +751,16 @@ func (a *app) renderRunLog() {
 		lines = rv.log.raw
 	}
 	var out []string
+	chat := rv.chatSession()
 	switch {
+	case !rv.raw && chat.ID != 0 && rv.chat.id == chat.ID:
+		out = a.conversationLines(&rv.chat, chat, max(w, 23))
+		if len(out) > 0 {
+			// Indented below with the rest.
+			for i := range out {
+				out[i] = strings.TrimPrefix(out[i], " ")
+			}
+		}
 	case rv.cursor < 0 || rv.cursor >= len(rv.stepRuns):
 		out = []string{a.styles.Muted.Render("no step selected")}
 	case rv.log.path == "":
@@ -791,6 +901,9 @@ func (a app) handleRunViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			a.rv.focus++
 		}
 		return a, nil
+	// ⏎ on a step with a session opens it; on any other it flips the pane.
+	case msg.String() == "enter" && a.hasStepSession():
+		return a, a.openStepChat()
 	case msg.String() == "tab", key.Matches(msg, a.keys.ExpandToggle):
 		if a.rv.focus == rvPaneLog {
 			a.rv.focus = rvPaneSteps
@@ -800,8 +913,9 @@ func (a app) handleRunViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case key.Matches(msg, a.keys.RawLog):
 		a.rv.raw = !a.rv.raw
+		chat := a.syncRunChat()
 		a.renderRunLog()
-		return a, nil
+		return a, chat
 
 	case key.Matches(msg, a.keys.CancelRun):
 		if a.rv.run.State.Terminal() {
@@ -1396,7 +1510,7 @@ func (a app) runSidebarLines(width int) []string {
 		if selected {
 			gutter, gutterStyle = g.SelBar+" ", s.SelBar
 		}
-		mark, markStyle := runStateCell(s, r.run.State)
+		mark, markStyle := runStateCell(s, r.shown())
 		name := r.workflow
 		if name == "" {
 			name = "workflow"
@@ -1447,12 +1561,13 @@ func (a app) runStepsLines(width int) []string {
 	if name == "" {
 		name = "workflow"
 	}
-	mark, markStyle := runStateCell(s, rv.run.State)
+	said, state := rv.stateText()
+	mark, markStyle := runStateCell(s, state)
 	lines := []string{
 		"",
 		"  " + s.SubHeader.Render(fmt.Sprintf("RUN %d", rv.runID)) + s.Dimmed.Render(" · "+name),
 	}
-	status := markStyle.Render(mark) + " " + markStyle.Render(string(rv.run.State)) +
+	status := markStyle.Render(mark) + " " + markStyle.Render(said) +
 		s.Muted.Render(" · "+fmtElapsed(runElapsed(rv.run, now)))
 	if cur, ok := rv.current(); ok && !rv.run.State.Terminal() {
 		if mod := logModTime(cur.LogPath); !mod.IsZero() {
@@ -1504,8 +1619,9 @@ func (a app) runStepsLines(width int) []string {
 				meta += " · " + fmtElapsed(sr.EndedAt.Sub(sr.StartedAt))
 			}
 		case isCur:
-			glyph, st := runStateCell(s, rv.run.State)
-			meta, metaStyle = glyph+" "+string(rv.run.State)+" · "+fmtElapsed(now.Sub(sr.StartedAt)), st
+			said, state := rv.stateText()
+			glyph, st := runStateCell(s, state)
+			meta, metaStyle = glyph+" "+said+" · "+fmtElapsed(now.Sub(sr.StartedAt)), st
 		default:
 			meta, metaStyle = "unfinished", s.Muted
 		}
@@ -1607,6 +1723,9 @@ func (a app) runViewHints() [][2]string {
 	}
 	if !a.rv.run.State.Terminal() {
 		hints = append(hints, [2]string{"cc", "cancel"})
+	}
+	if a.hasStepSession() {
+		hints = append(hints, [2]string{"⏎", "chat"})
 	}
 	return append(hints, [2]string{"v", "raw"}, [2]string{"esc/q", "back"}, [2]string{"?", "help"})
 }

@@ -22,6 +22,8 @@ func TestNewSessionPromptDefaultsToTheProjectCwd(t *testing.T) {
 	m = drive(t, m, refreshMsg{})
 
 	m = stepR(t, m)
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown}) // the tmux row
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	a := m.(app)
 	if a.promptKind != promptSessionCwd {
 		t.Fatalf("promptKind = %v, want promptSessionCwd", a.promptKind)
@@ -50,7 +52,8 @@ func TestLastSessionCwdBeatsTheProjectDefault(t *testing.T) {
 	}
 	m = drive(t, m, refreshMsg{})
 
-	m = stepR(t, m) // picker open, sel = 0 (+ new session)
+	m = stepR(t, m)
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown}) // the tmux row
 	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	a := m.(app)
 	if a.promptKind != promptSessionCwd {
@@ -72,7 +75,10 @@ func TestNewSessionPromptFallsBackToStartCwd(t *testing.T) {
 	}
 	m = drive(t, m, refreshMsg{})
 
-	a := stepR(t, m).(app)
+	m = stepR(t, m)
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown}) // the tmux row
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
+	a := m.(app)
 	if a.prompt.Value() != a.startCwd {
 		t.Errorf("prompt prefilled with %q, want startCwd %q", a.prompt.Value(), a.startCwd)
 	}

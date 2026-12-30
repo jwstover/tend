@@ -9,7 +9,7 @@ import (
 	"sort"
 )
 
-// The stream-json log a headless step writes (RunHeadless) is also the
+// The stream-json log `claude -p` wrote for a step is also the
 // only record of what the step cost: every result event carries the
 // session's token usage and price, and every tool call and its result
 // pass through as assistant and user events. ParseStepLog reads that back
@@ -93,7 +93,7 @@ type ToolUsage struct {
 }
 
 // ParseStepLog tallies a stream-json log -- live from a pipe or after the
-// fact from the file RunHeadless wrote -- into a StreamUsage. Lines that
+// fact from the file it was saved to -- into a StreamUsage. Lines that
 // are not JSON objects, and events the tally does not read, are skipped
 // rather than failing the parse, as ParseStream does; only a read error
 // is an error. A log with no result event yields zero totals with the

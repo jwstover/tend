@@ -464,6 +464,47 @@ func TestAgentsViewInteractivePaneShowsTask(t *testing.T) {
 	}
 }
 
+// A session the daemon runs over ACP has no terminal: `r` must not start a
+// claude on its transcript, and `dd` stops it through the daemon.
+func TestAgentsViewDaemonSession(t *testing.T) {
+	ctx := context.Background()
+	killed := stubKillSession(t)
+	m, s := wideApp(t)
+	resetDaemon(t, s)
+	tk, err := s.AddTask(ctx, "fix the bug")
+	if err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+	sess, err := s.CreateAgentSession(ctx, task.Session{
+		TaskID: tk.ID, ExternalID: "ext-acp", Cwd: "/tmp/work", Label: "over acp",
+		Agent: "codex", Holder: "h", Status: task.SessionIdle,
+	}, "s-1", nil)
+	if err != nil {
+		t.Fatalf("CreateAgentSession: %v", err)
+	}
+	m = drive(t, m, refreshMsg{})
+	m = enterAgents(t, m)
+
+	m = drive(t, m, keyPress('r'))
+	if a := m.(app); a.mode != modeChat || a.chat.id != sess.ID {
+		t.Fatalf("after r: mode %v, chat %d; want the chat view on %d", a.mode, a.chat.id, sess.ID)
+	}
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = drive(t, m, keyPress('q'))
+	if a := m.(app); a.mode != modeAgents {
+		t.Fatalf("mode after leaving the chat = %v, want the agents view", a.mode)
+	}
+
+	m = drive(t, m, keyPress('d'))
+	drive(t, m, keyPress('d'))
+	if got := testDaemon.named("stop-session"); len(got) != 1 || got[0].runID != sess.ID {
+		t.Errorf("stop calls = %v, want one for session %d", got, sess.ID)
+	}
+	if len(*killed) != 0 {
+		t.Errorf("a daemon session reached tmux: %v", *killed)
+	}
+}
+
 // A headless session's row reads its live run's state while its step is
 // the run's current, unfinished one: the session's own hooks say starting
 // and idle around the work and no pane exists to say working (tend task

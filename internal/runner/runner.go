@@ -1,7 +1,5 @@
 // Package runner drives one workflow run from step to step. The daemon
-// (internal/runhost) runs one Runner per live run; the hidden `tend
-// workflow run <run-id>` still runs one on its own, as the tmux sessions
-// started before the daemon did.
+// (internal/runhost) runs one Runner per live run.
 //
 // The loop, from tend task #179:
 //
@@ -16,9 +14,9 @@
 //  3. An edge's max_iterations bounds how often the run may follow that
 //     edge; exceeding it fails the run with a message saying so.
 //  4. Agent steps: create the step run, render the prompt with the task,
-//     cwd, Input, Feedback, Iteration and allowed Outcomes, create the
-//     session row, and exec claude headlessly (agent.HeadlessCmd via the
-//     Exec seam) with a runner-built system prompt block
+//     cwd, Input, Feedback, Iteration and allowed Outcomes, and give it to
+//     the step's agent (the Exec seam; the daemon's runs a session over
+//     ACP) with a runner-built system prompt block
 //     (workflow.StepSystemPrompt) stating the finish_step contract. On
 //     exit the outcome and deliverable written by finish_step are read
 //     back. A step that never called it is taken as "done" with the
@@ -38,12 +36,6 @@
 //     wrong (workflow.RetryPrompt) instead of being settled from the log
 //     it already failed on, and the step run picks up the model and
 //     permission mode its step has now.
-//  8. With Runner.Telemetry, once the run is claimed the runner hosts a
-//     localhost OTLP/HTTP-JSON receiver (internal/telemetry) until Run
-//     returns, and every agent step's claude exports to it with the step
-//     run id in the URL (tend task #31). Enrichment only: events land in
-//     workflow_step_run_events, any failure is logged and never fails a
-//     step, and the result-event usage stays the source of truth.
 //
 // Everything that shells out goes through Exec, so the transition logic
 // is tested against a fake without claude on the machine.
@@ -61,7 +53,6 @@ import (
 
 	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/task"
-	"github.com/jwstover/tend/internal/telemetry"
 	"github.com/jwstover/tend/internal/usage"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -87,21 +78,16 @@ type Store interface {
 	GetStepRun(ctx context.Context, id int64) (workflow.StepRun, error)
 	ListStepRunsForRun(ctx context.Context, runID int64) ([]workflow.StepRun, error)
 	FinishStepRun(ctx context.Context, id int64, outcome, deliverable string) error
-	SetStepRunLogPath(ctx context.Context, id int64, path string) error
 	SetStepRunSession(ctx context.Context, id int64, externalID string) error
-	SetStepRunSettings(ctx context.Context, id int64, model, permissionMode, advisorModel string) error
+	SetStepRunSettings(ctx context.Context, id int64, agent, model, permissionMode, advisorModel string) error
 	SetStepRunUsage(ctx context.Context, id int64, t usage.Tokens) error
-	AddStepRunEvents(ctx context.Context, stepRunID int64, evs []workflow.StepEvent) error
 
-	CreateStepRunSession(ctx context.Context, stepRunID, taskID int64, externalID, cwd, label, tmuxSession string) (task.Session, error)
-	SetSessionStatus(ctx context.Context, externalID string, status task.SessionStatus) error
 	Close() error
 }
 
-// StepExec is one attempt at an agent step: everything Exec needs to
-// build and run the claude process. Resume means the step run's session
-// already exists and Prompt is the next turn of it (agent.HeadlessResumeCmd)
-// rather than the first (agent.HeadlessCmd).
+// StepExec is one attempt at an agent step. Resume means the step run's
+// session already exists and Prompt is the next turn of it rather than the
+// first of a new one.
 type StepExec struct {
 	Run     workflow.Run
 	StepRun workflow.StepRun
@@ -110,9 +96,23 @@ type StepExec struct {
 	Resume  bool
 	// Nudged marks the one follow-up turn for a step that did not hand off.
 	Nudged bool
-	// Telemetry is where the step's claude exports OpenTelemetry; zero
-	// when the runner has no receiver.
-	Telemetry agent.TelemetryEndpoints
+}
+
+// ErrCannotRun marks a failure of an Exec that starting the step over would
+// not mend: its agent cannot be run here, say. It fails the run.
+var ErrCannotRun = errors.New("the step cannot be run")
+
+// Releaser is an Exec that keeps something of a step run's between attempts.
+// Release lets go of it once the step is over, failed or cancelled; a paused
+// step keeps it.
+type Releaser interface {
+	Release(ctx context.Context, sr workflow.StepRun) error
+}
+
+// Accountant is an Exec that knows what a step run has used, all attempts
+// together. Without one the step run's log is read.
+type Accountant interface {
+	Usage(ctx context.Context, sr workflow.StepRun) (usage.Tokens, error)
 }
 
 // Recoverer is an Exec whose step processes can outlive the runner that
@@ -137,11 +137,11 @@ type Recovery struct {
 	LogOffset int64
 }
 
-// Exec is the seam between the transition logic and the claude process.
-// Check reports whether steps can run at all (claude on $PATH); Run
-// executes one attempt with stdout tee'd to req.StepRun.LogPath and
-// returns the parsed result, the way agent.RunHeadless does. Run must
-// honour ctx: cancelling it is how a pause or cancel stops a step.
+// Exec is the seam between the transition logic and the step's agent.
+// Check reports whether steps can run at all; Run executes one attempt and
+// returns how it ended, having recorded on the step run the id of the
+// session it ran in. Run must honour ctx: cancelling it is how a pause or
+// cancel stops a step.
 type Exec interface {
 	Check() error
 	Run(ctx context.Context, req StepExec) (agent.HeadlessResult, error)
@@ -164,13 +164,7 @@ type Runner struct {
 	// running or waiting_review, as when it was paused just before. Without
 	// it a takeover claims a paused run.
 	KeepPaused bool
-	// Telemetry starts an OTLP receiver for the life of the run and points
-	// every agent step's claude at it (tend task #31). Off in tests unless
-	// one opts in; the daemon and the CLI's `run` command turn it on.
-	Telemetry bool
-
-	rcv   *telemetry.Receiver
-	logMu sync.Mutex
+	logMu      sync.Mutex
 }
 
 // DefaultPoll is how often the runner checks for a pause, cancel or gate
@@ -218,22 +212,6 @@ func (r *Runner) Run(ctx context.Context, runID int64, takeover bool) error {
 	if err != nil {
 		return err
 	}
-	if r.Telemetry {
-		if rcv, err := telemetry.Listen(r.sink(run.ID)); err != nil {
-			r.logf("run %d: telemetry off: %v", run.ID, err)
-		} else {
-			r.rcv = rcv
-			defer func() {
-				// Not ctx: it may already be cancelled when the runner is
-				// killed, and an export in flight should finish storing.
-				sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-				defer cancel()
-				_ = rcv.Close(sctx)
-				r.rcv = nil
-			}()
-			r.logf("run %d: receiving step telemetry on %s", run.ID, rcv.Addr())
-		}
-	}
 	wf, err := r.Store.GetWorkflow(ctx, run.WorkflowID)
 	if err != nil {
 		return r.fail(ctx, run, err.Error())
@@ -258,28 +236,30 @@ func (r *Runner) Run(ctx context.Context, runID int64, takeover bool) error {
 			return r.fail(ctx, run, err.Error())
 		}
 		if !sr.Finished() {
-			sr, err = r.resumeStep(ctx, run, tk, sr, retryReason)
+			fin, err := r.resumeStep(ctx, run, tk, sr, retryReason)
 			if err != nil {
-				return r.stopped(ctx, run, err)
+				return r.stopped(ctx, run, err, &sr)
 			}
+			sr = fin
 		}
 		if sr.Finished() {
 			// finish_step is called mid-session, so the process that handed
 			// off may still be running. The next step waits for it.
 			if _, err := r.recover(ctx, run, sr); err != nil {
-				return r.stopped(ctx, run, err)
+				return r.stopped(ctx, run, err, &sr)
 			}
+			r.release(ctx, sr)
 		}
 		last = &sr
 	}
 
 	for {
 		if err := r.checkRun(ctx, run.ID); err != nil {
-			return r.stopped(ctx, run, err)
+			return r.stopped(ctx, run, err, nil)
 		}
 		next, input, feedback, err := r.nextStep(ctx, run, wf, last)
 		if err != nil {
-			return r.stopped(ctx, run, err)
+			return r.stopped(ctx, run, err, nil)
 		}
 		if next == nil {
 			if err := r.Store.SetRunState(ctx, run.ID, workflow.RunDone); err != nil {
@@ -290,8 +270,9 @@ func (r *Runner) Run(ctx context.Context, runID int64, takeover bool) error {
 		}
 		sr, err := r.startStep(ctx, run, wf, tk, *next, input, feedback)
 		if err != nil {
-			return r.stopped(ctx, run, err)
+			return r.stopped(ctx, run, err, &sr)
 		}
+		r.release(ctx, sr)
 		last = &sr
 	}
 }
@@ -509,7 +490,7 @@ func (r *Runner) startStep(ctx context.Context, run workflow.Run, wf workflow.Wo
 	}
 
 	sr := workflow.StepRun{
-		RunID: run.ID, StepID: step.ID, PromptRendered: prompt,
+		RunID: run.ID, StepID: step.ID, PromptRendered: prompt, Agent: workflow.AgentOrDefault(step.Agent),
 		Model: step.Model, PermissionMode: step.PermissionMode, AdvisorModel: step.AdvisorModel,
 		Input: input, Feedback: feedback,
 	}
@@ -525,29 +506,20 @@ func (r *Runner) startStep(ctx context.Context, run workflow.Run, wf workflow.Wo
 	// no author has to remember it; recorded on the row like the prompt.
 	sr.SystemPrompt = workflow.StepSystemPrompt(workflow.HandoffContext{
 		TaskID: run.TaskID, Workflow: wf.Name, Step: step.Name, Iteration: data.Iteration, Outcomes: data.Outcomes,
+		Agent: sr.Agent,
 	})
-	sr.SessionExternalID, err = agent.NewSessionID()
-	if err != nil {
-		return workflow.StepRun{}, err
-	}
 	sr, err = r.Store.CreateStepRun(ctx, sr)
 	if err != nil {
 		return workflow.StepRun{}, err
 	}
-	sr.LogPath, err = agent.StepLogPath(run.ID, sr.ID)
+	r.logf("run %d: step %q (iteration %d) on %s", run.ID, step.Name, sr.Iteration, sr.Agent)
+	// The step run is returned with an error too, so that its session can be
+	// let go of.
+	fin, err := r.execStep(ctx, run, tk, step, sr, prompt, false, false)
 	if err != nil {
-		return workflow.StepRun{}, err
+		return sr, err
 	}
-	// Stored before the step starts so a log viewer can find the file
-	// while the step is still writing it.
-	if err := r.Store.SetStepRunLogPath(ctx, sr.ID, sr.LogPath); err != nil {
-		return workflow.StepRun{}, err
-	}
-	if err := r.createSession(ctx, run, tk, step, sr); err != nil {
-		return workflow.StepRun{}, err
-	}
-	r.logf("run %d: step %q (iteration %d) as session %s", run.ID, step.Name, sr.Iteration, sr.SessionExternalID)
-	return r.execStep(ctx, run, tk, step, sr, prompt, false, false)
+	return fin, nil
 }
 
 // resumeStep picks up a step run a previous runner left unfinished.
@@ -587,16 +559,6 @@ func (r *Runner) resumeStep(ctx context.Context, run workflow.Run, tk task.Task,
 		return workflow.StepRun{}, err
 	} else if fin.Finished() {
 		return r.settle(ctx, run, tk, step, fin, earlier.Result, nil, earlier.Nudged)
-	}
-	// A runner that died between creating the step run and recording where
-	// it logs.
-	if sr.LogPath == "" {
-		if sr.LogPath, err = agent.StepLogPath(run.ID, sr.ID); err != nil {
-			return workflow.StepRun{}, err
-		}
-		if err := r.Store.SetStepRunLogPath(ctx, sr.ID, sr.LogPath); err != nil {
-			return workflow.StepRun{}, err
-		}
 	}
 	if retryReason != "" {
 		if sr, err = r.refreshSettings(ctx, run, step, sr); err != nil {
@@ -655,7 +617,9 @@ func (r *Runner) recover(ctx context.Context, run workflow.Run, sr workflow.Step
 	select {
 	case st := <-interrupted:
 		r.logf("run %d: stopped an earlier attempt: run %s", run.ID, st)
-		_ = r.Store.SetSessionStatus(ctx, sr.SessionExternalID, task.SessionEnded)
+		if st != workflow.RunPaused {
+			r.release(ctx, sr)
+		}
 		return Recovery{}, errInterrupted
 	default:
 	}
@@ -668,11 +632,22 @@ func (r *Runner) recover(ctx context.Context, run workflow.Run, sr workflow.Step
 	return got, r.recordUsage(ctx, sr)
 }
 
-// recordUsage sets the step run's token total from its log, which holds the
-// result of every claude process that ran the step. It is called whenever an
+// recordUsage sets the step run's token total, asking the Exec, or else
+// reading its log. It is called whenever an
 // attempt has ended, by whichever runner sees that, and more than once does
 // no harm. A log that cannot be read leaves the total as it was.
 func (r *Runner) recordUsage(ctx context.Context, sr workflow.StepRun) error {
+	if a, ok := r.Exec.(Accountant); ok {
+		t, err := a.Usage(ctx, sr)
+		if err != nil {
+			r.logf("step run %d: token usage not recorded: %v", sr.ID, err)
+			return nil
+		}
+		if t.IsZero() {
+			return nil
+		}
+		return r.Store.SetStepRunUsage(ctx, sr.ID, t)
+	}
 	if sr.LogPath == "" {
 		return nil
 	}
@@ -702,15 +677,16 @@ func (r *Runner) recordUsage(ctx context.Context, sr workflow.StepRun) error {
 // run again, and the most common fix for a failed step (give it the
 // permission mode it was denied without) lives on the step.
 func (r *Runner) refreshSettings(ctx context.Context, run workflow.Run, step workflow.Step, sr workflow.StepRun) (workflow.StepRun, error) {
-	if sr.Model == step.Model && sr.PermissionMode == step.PermissionMode && sr.AdvisorModel == step.AdvisorModel {
+	agentName := workflow.AgentOrDefault(step.Agent)
+	if workflow.AgentOrDefault(sr.Agent) == agentName && sr.Model == step.Model && sr.PermissionMode == step.PermissionMode && sr.AdvisorModel == step.AdvisorModel {
 		return sr, nil
 	}
-	if err := r.Store.SetStepRunSettings(ctx, sr.ID, step.Model, step.PermissionMode, step.AdvisorModel); err != nil {
+	if err := r.Store.SetStepRunSettings(ctx, sr.ID, agentName, step.Model, step.PermissionMode, step.AdvisorModel); err != nil {
 		return workflow.StepRun{}, err
 	}
-	r.logf("run %d: step %q now runs with model %q, permission mode %q and advisor %q", run.ID, step.Name,
+	r.logf("run %d: step %q now runs on %s with model %q, permission mode %q and advisor %q", run.ID, step.Name, agentName,
 		orInherit(step.Model), orInherit(step.PermissionMode), orInherit(step.AdvisorModel))
-	sr.Model, sr.PermissionMode, sr.AdvisorModel = step.Model, step.PermissionMode, step.AdvisorModel
+	sr.Agent, sr.Model, sr.PermissionMode, sr.AdvisorModel = agentName, step.Model, step.PermissionMode, step.AdvisorModel
 	return sr, nil
 }
 
@@ -723,35 +699,29 @@ func orInherit(s string) string {
 }
 
 // startOver runs an unfinished agent step run again from its recorded
-// prompt under a brand-new session id, on the same row. The previous
-// session row (if any) is left as history and the log is not truncated:
-// agent.RunHeadless appends, so the earlier attempt stays readable above
-// the new one in the log viewer.
+// prompt in a new session, on the same row. The previous session stays as
+// history.
 func (r *Runner) startOver(ctx context.Context, run workflow.Run, tk task.Task, step workflow.Step, sr workflow.StepRun) (workflow.StepRun, error) {
-	var err error
-	sr.SessionExternalID, err = agent.NewSessionID()
-	if err != nil {
+	// Forgotten first, so that a runner dying here starts over too.
+	if err := r.Store.SetStepRunSession(ctx, sr.ID, ""); err != nil {
 		return workflow.StepRun{}, err
 	}
-	if err := r.Store.SetStepRunSession(ctx, sr.ID, sr.SessionExternalID); err != nil {
-		return workflow.StepRun{}, err
-	}
-	if err := r.createSession(ctx, run, tk, step, sr); err != nil {
-		return workflow.StepRun{}, err
-	}
+	sr.SessionExternalID = ""
+	// What ran it before is done with.
+	r.release(ctx, sr)
 	return r.execStep(ctx, run, tk, step, sr, sr.PromptRendered, false, false)
 }
 
-// createSession writes the agent_sessions row for a step's headless
-// session ahead of the process, as launchSessionCmd does, so the hooks
-// claude fires from its first turn land on a row. tmux_session is "" on
-// purpose: claude runs inside the runner's tmux session, whose pane is
-// the runner's output, not claude's chrome, so it is neither attachable
-// as a session nor something the capture-pane poller should classify.
-func (r *Runner) createSession(ctx context.Context, run workflow.Run, tk task.Task, step workflow.Step, sr workflow.StepRun) error {
-	_, err := r.Store.CreateStepRunSession(ctx, sr.ID, tk.ID, sr.SessionExternalID, run.Cwd,
-		step.Name+" — "+tk.Title, "")
-	return err
+// release lets go of what the Exec keeps of a step run. A failure to is
+// logged: the step is over whatever became of its session.
+func (r *Runner) release(ctx context.Context, sr workflow.StepRun) {
+	rel, ok := r.Exec.(Releaser)
+	if !ok || sr.ID == 0 || ctx.Err() != nil {
+		return
+	}
+	if err := rel.Release(ctx, sr); err != nil {
+		r.logf("step run %d: ending its session: %v", sr.ID, err)
+	}
 }
 
 // errNoResult marks an attempt that produced no result event at all --
@@ -774,30 +744,26 @@ func (r *Runner) execStep(ctx context.Context, run workflow.Run, tk task.Task, s
 		cancel()
 	})
 
-	// The step's session has no tmux pane of its own, so the TUI's
-	// capture-pane poller never classifies it as working; without this the
-	// row would read 'starting' for the whole life of the step. Best
-	// effort, like the 'ended' written after the process for the same
-	// reason: a hook (Stop, SessionEnd) landing later overwrites it.
-	_ = r.Store.SetSessionStatus(ctx, sr.SessionExternalID, task.SessionWorking)
 	req := StepExec{Run: run, StepRun: sr, TaskID: tk.ID, Prompt: prompt, Resume: resume, Nudged: nudged}
-	if r.rcv != nil {
-		req.Telemetry = agent.TelemetryEndpoints{Logs: r.rcv.LogsEndpoint(sr.ID), Metrics: r.rcv.MetricsEndpoint(sr.ID)}
-	}
 	res, runErr := r.Exec.Run(stepCtx, req)
 	cancel()
-	// Best effort: the SessionEnd hook normally did this already, but a
-	// killed step may not have got that far.
-	_ = r.Store.SetSessionStatus(ctx, sr.SessionExternalID, task.SessionEnded)
 
 	select {
 	case st := <-interrupted:
 		r.logf("run %d: step %q stopped: run %s", run.ID, step.Name, st)
+		if st != workflow.RunPaused {
+			r.release(ctx, sr)
+		}
 		return workflow.StepRun{}, errInterrupted
 	default:
 	}
 	if ctx.Err() != nil {
 		return workflow.StepRun{}, ctx.Err()
+	}
+	// The Exec has recorded which session the attempt ran in.
+	sr, err := r.Store.GetStepRun(ctx, sr.ID)
+	if err != nil {
+		return workflow.StepRun{}, err
 	}
 	if err := r.recordUsage(ctx, sr); err != nil {
 		return workflow.StepRun{}, err
@@ -838,6 +804,9 @@ func (r *Runner) settle(ctx context.Context, run workflow.Run, tk task.Task, ste
 	}
 
 	if !res.Found || res.NoSession {
+		if errors.Is(runErr, ErrCannotRun) {
+			return workflow.StepRun{}, fmt.Errorf("step %q: %w", step.Name, runErr)
+		}
 		if runErr == nil {
 			runErr = agent.ErrNoResult
 		}
@@ -971,7 +940,7 @@ func (r *Runner) checkRun(ctx context.Context, runID int64) error {
 // stopped turns an error out of the loop into Run's result: an
 // interrupt (paused/cancelled) and the runner's own ctx ending both
 // leave the run as it is; anything else fails it.
-func (r *Runner) stopped(ctx context.Context, run workflow.Run, err error) error {
+func (r *Runner) stopped(ctx context.Context, run workflow.Run, err error, sr *workflow.StepRun) error {
 	switch {
 	case errors.Is(err, errInterrupted):
 		return nil
@@ -979,6 +948,9 @@ func (r *Runner) stopped(ctx context.Context, run workflow.Run, err error) error
 		r.logf("run %d: runner interrupted; `tend workflow resume %d` picks the run back up", run.ID, run.ID)
 		return ctx.Err()
 	default:
+		if sr != nil {
+			r.release(ctx, *sr)
+		}
 		return r.fail(ctx, run, err.Error())
 	}
 }

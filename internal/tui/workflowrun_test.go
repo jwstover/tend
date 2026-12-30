@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -249,9 +250,7 @@ func TestRunWorkflowRefusals(t *testing.T) {
 			name:   "claude missing",
 			prompt: "Fix it.",
 			setup: func(t *testing.T) {
-				prev := checkInstalled
-				checkInstalled = func() error { return errors.New("claude: not found") }
-				t.Cleanup(func() { checkInstalled = prev })
+				testAgents.checkErr = errors.New("claude: not found")
 			},
 			want: "claude: not found",
 		},
@@ -392,4 +391,61 @@ func wfRunPickerNames(m tea.Model) []string {
 		out = append(out, w.Name)
 	}
 	return out
+}
+
+// A step whose agent's adapter is missing offers to install it, then goes on
+// to the cwd prompt.
+func TestRunWorkflowOffersToInstallAnAdapter(t *testing.T) {
+	m, s := newTestApp(t)
+	if _, err := s.AddTask(context.Background(), "do the thing"); err != nil {
+		t.Fatalf("AddTask: %v", err)
+	}
+	oneStepWorkflow(t, s, "ship", "Fix it.")
+	testAgents.install = "claude-agent-acp"
+	m = drive(t, m, refreshMsg{})
+	m = stepW(t, m)
+	m = drive(t, m, enter())
+	if a := m.(app); a.confirm == nil || a.promptKind != promptNone {
+		t.Fatalf("confirm=%v prompt=%v, want to be asked about installing", a.confirm, a.promptKind)
+	}
+	m = drive(t, m, keyPress('y'))
+	if a := m.(app); a.promptKind != promptWorkflowCwd || !slices.Equal(testAgents.installed, []string{"claude"}) {
+		t.Errorf("prompt=%v installed=%v, want claude installed and the cwd asked for", a.promptKind, testAgents.installed)
+	}
+}
+
+// `v` warns of a step whose agent cannot be run here.
+func TestValidateWarnsOfAMissingAgent(t *testing.T) {
+	m, s := newTestApp(t)
+	oneStepWorkflow(t, s, "ship", "Fix it.")
+	testAgents.checkErr = errors.New("claude is not on $PATH")
+	m = drive(t, m, refreshMsg{})
+	m = drive(t, m, keyPress('W'))
+	m = drive(t, m, keyPress('v'))
+	a := m.(app)
+	if len(a.wfProblems) != 1 || !strings.Contains(a.status.text, "claude is not on $PATH") {
+		t.Errorf("problems=%v status=%+v, want the missing agent reported", a.wfProblems, a.status)
+	}
+}
+
+// `o` moves a step to another agent, dropping what that one does not have.
+func TestStepAgentPicker(t *testing.T) {
+	ctx := context.Background()
+	m, s := newTestApp(t)
+	_, step := oneStepWorkflow(t, s, "ship", "Fix it.")
+	if err := s.SetStepModel(ctx, step.ID, "haiku"); err != nil {
+		t.Fatalf("SetStepModel: %v", err)
+	}
+	m = drive(t, m, refreshMsg{})
+	m = drive(t, m, keyPress('W'))
+	m = drive(t, m, keyPress('l'))
+	m = drive(t, m, keyPress('o'))
+	m = drive(t, m, keyPress('2'))
+	st, err := s.GetStep(ctx, step.ID)
+	if err != nil {
+		t.Fatalf("GetStep: %v", err)
+	}
+	if st.Agent != workflow.AgentCodex || st.Model != "" {
+		t.Errorf("step = %+v (status %+v), want codex with claude's model dropped", st, m.(app).status)
+	}
 }

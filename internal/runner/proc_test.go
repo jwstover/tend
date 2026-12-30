@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/jwstover/tend/internal/agent"
+	"github.com/jwstover/tend/internal/store"
 	"github.com/jwstover/tend/internal/workflow"
 )
 
@@ -53,7 +54,7 @@ func TestResumeOfASessionNeverStartedStartsTheStep(t *testing.T) {
 	f := newFixture(t)
 	f.step("implement", workflow.StepAgent)
 	run := f.run()
-	ex := &neverStarted{}
+	ex := &neverStarted{s: f.s}
 	r := &Runner{Store: f.s, Exec: ex, Log: io.Discard}
 
 	// The first runner dies before claude is started.
@@ -73,6 +74,7 @@ func TestResumeOfASessionNeverStartedStartsTheStep(t *testing.T) {
 }
 
 type neverStarted struct {
+	s       *store.Store
 	die     context.CancelFunc
 	resumes []bool
 }
@@ -81,12 +83,19 @@ func (*neverStarted) Check() error { return nil }
 
 func (e *neverStarted) Run(ctx context.Context, req StepExec) (agent.HeadlessResult, error) {
 	if e.die != nil {
+		// It dies with the session recorded and no prompt given.
+		if err := openSession(ctx, e.s, &req); err != nil {
+			return agent.HeadlessResult{}, err
+		}
 		e.die()
 		return agent.HeadlessResult{}, context.Canceled
 	}
 	e.resumes = append(e.resumes, req.Resume)
 	if req.Resume {
 		return agent.HeadlessResult{Found: true, IsError: true, NoSession: true}, errors.New("exit status 1")
+	}
+	if err := openSession(ctx, e.s, &req); err != nil {
+		return agent.HeadlessResult{}, err
 	}
 	return agent.HeadlessResult{Found: true, Text: "done"}, nil
 }

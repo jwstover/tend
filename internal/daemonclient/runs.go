@@ -173,6 +173,13 @@ func (r *Runs) Driving(ctx context.Context, id int64) (bool, error) {
 	return res.Run.Driving, nil
 }
 
+// StopSession ends a session the daemon runs, after its recap.
+func (r *Runs) StopSession(ctx context.Context, id int64) error {
+	return r.call(ctx, api.MethodSessionStop, api.SessionActionParams{
+		RequestID: NewRequestID(), SessionID: api.SessionID(strconv.FormatInt(id, 10)),
+	}, nil)
+}
+
 // FollowLog reads a step run's log from a byte offset as it is written,
 // ending once nothing more will be. It outlasts lost connections.
 func (r *Runs) FollowLog(ctx context.Context, id, stepRunID, offset int64) io.ReadCloser {

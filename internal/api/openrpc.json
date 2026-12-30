@@ -469,6 +469,12 @@
           "schema": {
             "type": "string"
           }
+        },
+        {
+          "name": "session_id",
+          "schema": {
+            "type": "string"
+          }
         }
       ],
       "result": {
@@ -516,6 +522,326 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/ApprovalAnswerResult"
+        }
+      }
+    },
+    {
+      "name": "session.list",
+      "summary": "List sessions.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "task_id",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "live_only",
+          "schema": {
+            "type": "boolean"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionListResult"
+        }
+      }
+    },
+    {
+      "name": "session.get",
+      "summary": "Get a session.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.start",
+      "summary": "Start an agent on a task.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "task_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "agent",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "cwd",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "model",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "mode",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "prompt",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.prompt",
+      "summary": "Send a prompt.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "text",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.interrupt",
+      "summary": "Interrupt the turn under way.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.stop",
+      "summary": "End a session.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.stop_background",
+      "summary": "Stop what the agent left running.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.resume",
+      "summary": "Start an ended session again.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.set_options",
+      "summary": "Change the model or mode.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "request_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "model",
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "mode",
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/SessionResult"
+        }
+      }
+    },
+    {
+      "name": "session.transcript",
+      "summary": "Stream a session's transcript.",
+      "x-access": "open",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "session_id",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "offset",
+          "schema": {
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/StreamResult"
         }
       }
     }
@@ -589,6 +915,7 @@
     {
       "name": "transcript",
       "x-access": "open",
+      "openedBy": "session.transcript",
       "resume": "byte offset",
       "slowReader": "waits",
       "item": {
@@ -1039,6 +1366,9 @@
           "cwd": {
             "type": "string"
           },
+          "error": {
+            "type": "string"
+          },
           "host": {
             "type": "string"
           },
@@ -1114,6 +1444,31 @@
           "session"
         ]
       },
+      "SessionListResult": {
+        "type": "object",
+        "properties": {
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Session"
+            }
+          }
+        },
+        "required": [
+          "sessions"
+        ]
+      },
+      "SessionResult": {
+        "type": "object",
+        "properties": {
+          "session": {
+            "$ref": "#/components/schemas/Session"
+          }
+        },
+        "required": [
+          "session"
+        ]
+      },
       "SnapshotEvent": {
         "type": "object",
         "properties": {
@@ -1156,6 +1511,9 @@
         "type": "object",
         "properties": {
           "advisor_model": {
+            "type": "string"
+          },
+          "agent": {
             "type": "string"
           },
           "agent_session_id": {

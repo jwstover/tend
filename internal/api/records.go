@@ -73,6 +73,8 @@ type Session struct {
 	LastActiveAt   time.Time    `json:"last_active_at"`
 	StartedBy      Actor        `json:"started_by"`
 	Can            []Capability `json:"can"`
+	// Error is why the session last stopped, when nobody asked it to.
+	Error string `json:"error,omitempty"`
 }
 
 // TerminalSize is a terminal's size in cells.
@@ -159,6 +161,7 @@ type StepRun struct {
 	StepName       string     `json:"step_name"`
 	StepKind       StepKind   `json:"step_kind"`
 	Iteration      int64      `json:"iteration"`
+	Agent          string     `json:"agent,omitempty"`
 	AgentSessionID string     `json:"agent_session_id,omitempty"`
 	PromptRendered string     `json:"prompt_rendered,omitempty"`
 	SystemPrompt   string     `json:"system_prompt,omitempty"`

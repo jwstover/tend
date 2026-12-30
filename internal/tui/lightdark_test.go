@@ -3,11 +3,14 @@ package tui
 import (
 	"context"
 	"image/color"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/jwstover/tend/internal/api"
 )
 
 // The terminal's background reply restyles what was already drawn: list
@@ -106,4 +109,64 @@ func TestBackgroundTickerKeepsAsking(t *testing.T) {
 			return
 		}
 	}
+}
+
+// Conversations keep what they rendered, so a new background must reach
+// blocks already drawn: in the chat, its prompt box and the agents view.
+func TestBackgroundColorRestylesConversations(t *testing.T) {
+	const (
+		darkText, lightText = "38;5;252", "38;5;234" // glamour text
+		darkChip, lightChip = "48;5;236", "48;5;254" // inline code
+	)
+	items := []api.TranscriptItem{
+		{ID: "h:1", Kind: api.TranscriptUserMessage, Text: "hello"},
+		{ID: "h:2", Kind: api.TranscriptAgentText, Text: "plain `inline`"},
+	}
+	check := func(t *testing.T, m tea.Model) {
+		t.Helper()
+		dark := m.View().Content
+		m = drive(t, m, tea.BackgroundColorMsg{Color: color.White})
+		light := m.View().Content
+		for _, c := range []string{darkText, darkChip} {
+			if !strings.Contains(dark, c) {
+				t.Errorf("dark view lacks %s", c)
+			}
+			if strings.Contains(light, c) {
+				t.Errorf("light view still has dark color %s", c)
+			}
+		}
+		for _, c := range []string{lightText, lightChip} {
+			if !strings.Contains(light, c) {
+				t.Errorf("light view lacks %s", c)
+			}
+		}
+		m = drive(t, m, tea.BackgroundColorMsg{Color: color.Black})
+		if m.View().Content != dark {
+			t.Error("switching back to dark did not restore the dark view")
+		}
+	}
+	t.Run("chat", func(t *testing.T) {
+		m, _, _ := chatOn(t, items...)
+		check(t, m)
+		m = drive(t, m, tea.BackgroundColorMsg{Color: color.White})
+		got := m.(app).chat.input.Styles()
+		if want := chatInputStyles(false); !reflect.DeepEqual(got, want) {
+			t.Errorf("prompt box styles = %+v, want the light ones", got)
+		}
+	})
+	t.Run("agents view", func(t *testing.T) {
+		m, _, _ := previewOn(t, items...)
+		check(t, m)
+	})
+	t.Run("a chat opened on light", func(t *testing.T) {
+		m, _, _ := previewOn(t, items...)
+		m = drive(t, m, tea.BackgroundColorMsg{Color: color.White})
+		m = drive(t, m, keyPress('r'))
+		if m.(app).mode != modeChat {
+			t.Fatalf("mode = %v, want the chat", m.(app).mode)
+		}
+		if got := m.View().Content; strings.Contains(got, darkText) || !strings.Contains(got, lightText) {
+			t.Error("the chat is not in light colors")
+		}
+	})
 }

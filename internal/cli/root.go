@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/jwstover/tend/internal/acpagent"
 	"github.com/jwstover/tend/internal/mcpserver"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/version"
@@ -101,12 +102,14 @@ func newRootCmd(open StoreFactory, runTUI TUIRunner, openMCP MCPStoreFactory, op
 	root.AddCommand(newSessionCmd(openTaskHere, func() string { return resolveDBPath(dbPath) }))
 	root.AddCommand(newDaemonCmd(runDaemon, func() string { return resolveDBPath(dbPath) }))
 	root.AddCommand(newAuthCmd())
+	root.AddCommand(newHoldCmd())
 	root.AddCommand(newLsCmd(openHere))
 	root.AddCommand(newProjectsCmd(openHere))
 	root.AddCommand(newStandupCmd(openHere))
 	root.AddCommand(newUsageCmd())
 	root.AddCommand(newLogCmd(openHere))
 	root.AddCommand(newMcpCmd(openMCPHere))
+	root.AddCommand(newAgentCmd(acpagent.Machine{}))
 	root.AddCommand(newAgentHookCmd(openHere))
 	root.AddCommand(newWorkflowCmd(openWorkflowHere, func() string { return resolveDBPath(dbPath) }))
 	root.AddCommand(newScheduleCmd(openScheduleHere, func() string { return resolveDBPath(dbPath) }))

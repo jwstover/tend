@@ -281,6 +281,10 @@ func (s *fakeStore) SetDue(_ context.Context, id int64, due *string) error {
 	return nil
 }
 
+func (s *fakeStore) StepRunTranscripts(context.Context, int64) ([]task.StepTranscript, error) {
+	return nil, nil
+}
+
 func (s *fakeStore) ListStepRunEvents(_ context.Context, id int64) ([]workflow.StepEvent, error) {
 	return s.events[id], nil
 }
@@ -548,6 +552,16 @@ func (s *fakeStore) SetStepKind(_ context.Context, id int64, kind workflow.StepK
 		return fmt.Errorf("step %d: %w", id, workflow.ErrStepNotFound)
 	}
 	st.Kind = kind
+	s.steps[id] = st
+	return nil
+}
+
+func (s *fakeStore) SetStepAgent(_ context.Context, id int64, agent string) error {
+	st, ok := s.steps[id]
+	if !ok {
+		return fmt.Errorf("step %d: %w", id, workflow.ErrStepNotFound)
+	}
+	st.Agent = agent
 	s.steps[id] = st
 	return nil
 }

@@ -43,11 +43,35 @@ const (
 	wfPickPermission
 	wfPickAdvisor
 	wfPickEdgeTarget // the step an edge being drafted leads to
+	wfPickAgent
 )
 
 // wfPickerOption is one row of the picker: what it shows and what it
 // stores. value "" means "inherit the default", shown as such.
 type wfPickerOption struct{ label, value string }
+
+// stepAgentOptions are the agents a step can run on.
+var stepAgentOptions = []wfPickerOption{
+	{"claude", workflow.AgentClaude},
+	{"codex", workflow.AgentCodex},
+}
+
+// codexModelOptions and codexPermissionOptions are Codex's. Its models come
+// and go with the account; any id can be set over MCP.
+var (
+	codexModelOptions = []wfPickerOption{
+		{"gpt-6-luna", "gpt-6-luna"},
+		{"gpt-5.6-luna", "gpt-5.6-luna"},
+		{"inherit", ""},
+	}
+	codexPermissionOptions = []wfPickerOption{
+		{"read-only", "read-only"},
+		{"workspace-write", "workspace-write"},
+		{"agent", "agent"},
+		{"agent-full-access", "agent-full-access"},
+		{"inherit", ""},
+	}
+)
 
 // stepModelOptions are the models a step can pin. The names are what
 // claude's --model accepts as aliases; "" leaves the choice to claude.
@@ -201,7 +225,7 @@ func (a *app) setSteps(workflowID int64, steps []workflow.Step, edges []workflow
 	a.wfEdgeCursor = max(min(a.wfEdgeCursor, len(stepEdges)-1), 0)
 
 	if workflowID != 0 && a.wfProblemsFor == workflowID {
-		a.wfProblems = workflow.Validate(steps, edges)
+		a.wfProblems = append(workflow.Validate(steps, edges), workflow.AgentProblems(steps, a.wfUnavailable)...)
 	} else {
 		a.wfProblems, a.wfProblemsFor = nil, 0
 	}
@@ -372,6 +396,9 @@ func (a app) handleStepsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, a.keys.EditBody):
 		return a, editStepPromptCmd(st)
+	case key.Matches(msg, a.keys.StepAgent):
+		a.openWfPicker(wfPickAgent, st)
+		return a, nil
 	case key.Matches(msg, a.keys.StepModel):
 		a.openWfPicker(wfPickModel, st)
 		return a, nil
@@ -379,6 +406,9 @@ func (a app) handleStepsKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		a.openWfPicker(wfPickPermission, st)
 		return a, nil
 	case key.Matches(msg, a.keys.StepAdvisor):
+		if !workflow.SupportsAdvisor(st.Agent) {
+			return a, statusCmd(flash{text: workflow.AgentOrDefault(st.Agent) + " has no advisor model"})
+		}
 		a.openWfPicker(wfPickAdvisor, st)
 		return a, nil
 	case key.Matches(msg, a.keys.StepKind):
@@ -677,27 +707,63 @@ func (a app) saveStepPrompt(stepID int64, path string) tea.Cmd {
 }
 
 // validateSelectedWorkflow is `v`: it checks the selected workflow's graph
-// and prompts (workflow.Validate) and shows the problems under the steps,
-// where they stay -- recomputed on every reload -- until they are fixed.
-// The flash carries the first problem and a count. Validate is pure, so
-// it runs here in Update; the flash is a Cmd only so it arrives like every
-// other outcome.
+// and prompts (workflow.Validate) and that its steps' agents can be run
+// here, and shows the problems under the steps, where they stay --
+// recomputed on every reload -- until they are fixed. Looking for an agent
+// runs its CLI, so that part is a Cmd and applyAgentsChecked says it all.
 func (a *app) validateSelectedWorkflow() tea.Cmd {
 	w, ok := a.selectedWorkflow()
 	if !ok {
 		return nil
 	}
-	steps, edges := a.wfSteps, a.wfEdges
-	if a.wfStepsFor != w.ID {
-		steps, edges = nil, nil
+	var steps []workflow.Step
+	if a.wfStepsFor == w.ID {
+		steps = a.wfSteps
 	}
-	a.wfProblems, a.wfProblemsFor = workflow.Validate(steps, edges), w.ID
+	a.wfProblemsFor = w.ID
+	return func() tea.Msg {
+		unavailable := map[string]string{}
+		for _, st := range steps {
+			name := workflow.AgentOrDefault(st.Agent)
+			if st.Kind != workflow.StepAgent {
+				continue
+			}
+			if _, done := unavailable[name]; done {
+				continue
+			}
+			unavailable[name] = ""
+			switch install, err := machineAgents.Check(a.ctx, name); {
+			case err != nil:
+				unavailable[name] = err.Error()
+			case install != "":
+				unavailable[name] = fmt.Sprintf("%s is not installed (`tend agent install %s`)", install, name)
+			}
+		}
+		return agentsCheckedMsg{workflowID: w.ID, unavailable: unavailable}
+	}
+}
+
+// applyAgentsChecked shows what `v` found.
+func (a *app) applyAgentsChecked(msg agentsCheckedMsg) tea.Cmd {
+	a.wfUnavailable = msg.unavailable
+	w, ok := a.selectedWorkflow()
+	if !ok || w.ID != msg.workflowID {
+		return nil
+	}
+	var steps []workflow.Step
+	var edges []workflow.Edge
+	if a.wfStepsFor == w.ID {
+		steps, edges = a.wfSteps, a.wfEdges
+	}
+	a.wfProblems = append(workflow.Validate(steps, edges), workflow.AgentProblems(steps, a.wfUnavailable)...)
+	a.wfProblemsFor = w.ID
 	if n := len(a.wfProblems); n > 0 {
 		text := a.wfProblems[0].String()
 		if n > 1 {
 			text += fmt.Sprintf(" (+%d more)", n-1)
 		}
-		return statusCmd(flash{isErr: true, text: text})
+		a.status = flash{isErr: true, text: text}
+		return nil
 	}
 	noun := "steps"
 	if len(steps) == 1 {
@@ -755,7 +821,7 @@ func (a *app) openEdgeTargetPicker(draft *edgeDraft) {
 			}
 		}
 	}
-	opts := stepOptions(wfPickEdgeTarget, a.wfSteps)
+	opts := stepOptions(wfPickEdgeTarget, workflow.Step{}, a.wfSteps)
 	a.wfPicker = picker[wfPickerOption]{
 		open: true, items: opts, numbered: true,
 		label: func(o wfPickerOption) string { return o.label },
@@ -803,14 +869,63 @@ func (a *app) submitEdgeMax(draft *edgeDraft, value string) tea.Cmd {
 	}
 }
 
+// setStepAgent moves a step to another agent. Settings the new one does not
+// have go back to inherit, and the flash says so.
+func (a app) setStepAgent(st workflow.Step, name string) tea.Cmd {
+	after := st
+	after.Agent = name
+	var dropped []string
+	if !workflow.SupportsModel(name, st.Model) {
+		after.Model = ""
+		dropped = append(dropped, "model")
+	}
+	if !workflow.SupportsMode(name, st.PermissionMode) {
+		after.PermissionMode = ""
+		dropped = append(dropped, "permission mode")
+	}
+	if st.AdvisorModel != "" && !workflow.SupportsAdvisor(name) {
+		after.AdvisorModel = ""
+		dropped = append(dropped, "advisor")
+	}
+	text := fmt.Sprintf("%s agent → %s", st.Name, name)
+	if len(dropped) > 0 {
+		text += " · " + strings.Join(dropped, ", ") + " back to inherit"
+	}
+	return a.setStepAttr(st.ID, flash{kind: flashEdit, text: text}, func() error {
+		if err := a.store.SetStepAgent(a.ctx, st.ID, name); err != nil {
+			return err
+		}
+		if after.Model != st.Model {
+			if err := a.store.SetStepModel(a.ctx, st.ID, after.Model); err != nil {
+				return err
+			}
+		}
+		if after.PermissionMode != st.PermissionMode {
+			if err := a.store.SetStepPermissionMode(a.ctx, st.ID, after.PermissionMode); err != nil {
+				return err
+			}
+		}
+		if after.AdvisorModel != st.AdvisorModel {
+			return a.store.SetStepAdvisorModel(a.ctx, st.ID, after.AdvisorModel)
+		}
+		return nil
+	})
+}
+
 // --- picker overlay ---
 
 // stepOptions is the picker's rows for kind, called once at open time. For
 // an edge target the rows are the workflow's steps, numbered as the
 // preview numbers them, with the step id as the value.
-func stepOptions(kind wfPickerKind, steps []workflow.Step) []wfPickerOption {
+func stepOptions(kind wfPickerKind, st workflow.Step, steps []workflow.Step) []wfPickerOption {
+	codex := workflow.AgentOrDefault(st.Agent) == workflow.AgentCodex
 	switch kind {
+	case wfPickAgent:
+		return stepAgentOptions
 	case wfPickPermission:
+		if codex {
+			return codexPermissionOptions
+		}
 		return stepPermissionOptions
 	case wfPickAdvisor:
 		return stepAdvisorOptions
@@ -820,6 +935,9 @@ func stepOptions(kind wfPickerKind, steps []workflow.Step) []wfPickerOption {
 			opts = append(opts, wfPickerOption{label: st.Name, value: strconv.FormatInt(st.ID, 10)})
 		}
 		return opts
+	}
+	if codex {
+		return codexModelOptions
 	}
 	return stepModelOptions
 }
@@ -831,12 +949,14 @@ func (a *app) openWfPicker(kind wfPickerKind, st workflow.Step) {
 	a.wfPickerKind, a.wfPickerStepID = kind, st.ID
 	current := st.Model
 	switch kind {
+	case wfPickAgent:
+		current = workflow.AgentOrDefault(st.Agent)
 	case wfPickPermission:
 		current = st.PermissionMode
 	case wfPickAdvisor:
 		current = st.AdvisorModel
 	}
-	opts := stepOptions(kind, a.wfSteps)
+	opts := stepOptions(kind, st, a.wfSteps)
 	a.wfPicker = picker[wfPickerOption]{
 		open: true, items: opts, numbered: true,
 		label: func(o wfPickerOption) string { return o.label },
@@ -883,6 +1003,8 @@ func (a app) handleWfPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				seed, stepID)
 			a.wfEdgeDraft = draft
 			return a, cmd
+		case wfPickAgent:
+			return a, a.setStepAgent(st, o.value)
 		case wfPickPermission:
 			status := flash{kind: flashEdit, text: fmt.Sprintf("%s permission mode → %s", st.Name, o.label)}
 			return a, a.setStepAttr(st.ID, status, func() error {
@@ -923,6 +1045,8 @@ func (a app) wfPickerView() string {
 	switch {
 	case a.wfPickerKind == wfPickEdgeTarget && a.wfEdgeDraft != nil:
 		title = s.Title.Render(fmt.Sprintf("%s on %s -> ", name, a.wfEdgeDraft.outcome)) + s.Dimmed.Render("which step?")
+	case a.wfPickerKind == wfPickAgent:
+		title = s.Title.Render("agent for ") + s.Dimmed.Render(name)
 	case a.wfPickerKind == wfPickPermission:
 		title = s.Title.Render("permission mode for ") + s.Dimmed.Render(name)
 	case a.wfPickerKind == wfPickAdvisor:
@@ -1052,6 +1176,9 @@ func (a app) stepsPaneLines(width int) (lines []string, focusLine int) {
 		}
 		num := fmt.Sprintf("%d  ", row.Number)
 		meta := string(st.Kind)
+		if st.Kind == workflow.StepAgent && workflow.AgentOrDefault(st.Agent) != workflow.AgentClaude {
+			meta += " · " + st.Agent
+		}
 		if st.Model != "" {
 			meta += " · " + st.Model
 		}
@@ -1193,7 +1320,7 @@ func (a app) workflowsHints() [][2]string {
 	case wfPaneSteps:
 		return [][2]string{
 			{"j/k", "move"}, {"h", "to workflows"}, {"l/⏎", "edges"}, {"n", "add step"}, {"e", "edit prompt"},
-			{"m", "model"}, {"p", "permission"}, {"t", "agent/gate"}, {"J/K", "reorder"},
+			{"o", "agent"}, {"m", "model"}, {"p", "permission"}, {"t", "agent/gate"}, {"J/K", "reorder"},
 			{"dd", "delete"}, {"v", "validate"},
 		}
 	}

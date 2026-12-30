@@ -28,6 +28,12 @@ import (
 
 // Store is the slice of the persistence layer the TUI needs.
 type Store interface {
+	// The chat view (chat.go): a session the daemon runs and what it is
+	// waiting on. HeldSessions is for the daemon keeper.
+	GetSession(ctx context.Context, id int64) (task.Session, error)
+	OpenPermissions(ctx context.Context, sessionID int64) ([]task.SessionPermission, error)
+	SessionTranscript(ctx context.Context, sessionID int64) (task.SessionTranscript, error)
+	HeldSessions(ctx context.Context) ([]task.Session, error)
 	AddTaskIn(ctx context.Context, projectID int64, title string) (task.Task, error)
 	AddTaskWithBodyIn(ctx context.Context, projectID int64, title, body string) (task.Task, error)
 	AddChild(ctx context.Context, parentID int64, title string) (task.Task, error)
@@ -120,6 +126,7 @@ type Store interface {
 	ListSteps(ctx context.Context, workflowID int64) ([]workflow.Step, error)
 	AddStep(ctx context.Context, workflowID int64, name string, kind workflow.StepKind) (workflow.Step, error)
 	SetStepKind(ctx context.Context, id int64, kind workflow.StepKind) error
+	SetStepAgent(ctx context.Context, id int64, agent string) error
 	SetStepModel(ctx context.Context, id int64, model string) error
 	SetStepPermissionMode(ctx context.Context, id int64, mode string) error
 	SetStepAdvisorModel(ctx context.Context, id int64, model string) error
@@ -176,6 +183,7 @@ func Run(ctx context.Context, s Store, watcher ChangeWatcher, dbPath string) err
 
 	model := newApp(ctx, s, dbPath)
 	defer model.runs.Close()
+	defer model.sessions.Close()
 	p := tea.NewProgram(model, tea.WithContext(ctx))
 	go runSessionPoller(pollCtx, s, p.Send)
 	startQuotaPoller(pollCtx, p.Send)
@@ -270,6 +278,7 @@ const (
 	modeSchedules // every workflow schedule (schedules.go)
 	modeSettings  // the user-facing settings (settings.go)
 	modeUsage     // claude token usage and quota (usageview.go)
+	modeChat      // the chat view (chat.go)
 )
 
 // pane identifies which column owns the keyboard. It replaces an earlier
@@ -296,6 +305,7 @@ const (
 	promptDue
 	promptSessionCwd
 	promptWorkflowCwd // cwd for a workflow run; the pending request is wfRunPending
+	promptChatCwd     // cwd for a chat session; the pending request is app.cs
 	promptRename
 	promptNewProject
 	promptRenameProject
@@ -442,9 +452,7 @@ type (
 	// returning; last_active_at is only bumped on a clean exit. since is
 	// the transcript's line count at the moment it was resumed (see
 	// resumeSessionCmd), passed to recapSessionCmd to scope the recap to
-	// only what happened after that point. takeover is set when the
-	// resume was a takeover of a paused run's step (takeover.go): the
-	// return then opens the takeover picker rather than firing a recap.
+	// only what happened after that point.
 	sessionResumedMsg struct {
 		sessionRowID int64
 		taskID       int64
@@ -452,7 +460,6 @@ type (
 		externalID   string
 		since        int
 		backgrounded bool
-		takeover     takeoverRef
 		err          error
 	}
 	// takeoverReturnedMsg carries what the takeover picker needs once the
@@ -488,6 +495,18 @@ type (
 	// log, which runLogLoadedMsg brings in pieces -- a read from offset
 	// `from` to `to`, so a tail appends and a stale read is recognized and
 	// dropped.
+	// agentsCheckedMsg is what stands in the way of running each agent a
+	// workflow's steps name, "" for nothing.
+	agentsCheckedMsg struct {
+		workflowID  int64
+		unavailable map[string]string
+	}
+	// workflowAgentMissingMsg is a run held up by an adapter not installed.
+	workflowAgentMissingMsg struct {
+		t             task.Task
+		w             workflow.Workflow
+		name, install string
+	}
 	runsForViewMsg struct {
 		t    task.Task
 		runs []runSummary
@@ -501,6 +520,8 @@ type (
 		stepOutcomes map[int64][]string
 		runnerGone   bool
 		runs         []runSummary // the task's runs, for the sidebar; nil if unreadable
+		// sessions is each step run's session; nil if unreadable.
+		sessions map[int64]task.Session
 	}
 	runLogLoadedMsg struct {
 		stepRunID int64
@@ -552,6 +573,12 @@ type (
 const pollInterval = 4 * time.Second
 
 type app struct {
+	// The chat view and the session being asked for (chat.go, chatstart.go).
+	chat     chatState
+	cs       chatStart
+	choice   chatChoice // the picker of a session's model or mode
+	sessions SessionControl
+
 	ctx   context.Context
 	store Store
 
@@ -680,6 +707,9 @@ type app struct {
 	// clear as they are fixed.
 	wfProblems    []workflow.Problem
 	wfProblemsFor int64
+
+	// wfUnavailable says why each agent `v` found missing cannot be run.
+	wfUnavailable map[string]string
 
 	// Step attribute picker overlay: model, permission mode, or the target
 	// step of the edge being drafted.
@@ -849,10 +879,10 @@ func newApp(ctx context.Context, s Store, dbPath string) app {
 	styles := DefaultStyles()
 	wd, _ := os.Getwd() // best-effort; "" just falls through to an empty cwd prompt
 	return app{
-		ctx:             ctx,
-		store:           s,
-		dbPath:          dbPath,
-		runs:            openRuns(dbPath),
+		ctx:    ctx,
+		store:  s,
+		dbPath: dbPath,
+		runs:   openRuns(dbPath), sessions: openSessions(dbPath),
 		keys:            defaultKeyMap(),
 		styles:          styles,
 		isDark:          true,
@@ -927,8 +957,11 @@ func (a *app) setDark(isDark bool) tea.Cmd {
 	area := modalInputStyles(isDark)
 	area.Cursor.Blink = a.modal.area.Styles().Cursor.Blink
 	a.modal.area.SetStyles(area)
+	if a.mode == modeChat {
+		a.chat.input.SetStyles(chatInputStyles(isDark))
+	}
 
-	a.resize()
+	a.resize() // also renders conversations again
 	return tea.Batch(a.rebuildList(), a.syncDetail(true))
 }
 
@@ -1055,6 +1088,46 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 
+	case chatSessionMsg:
+		return a, a.applyChatSession(msg)
+
+	case chatItemsMsg:
+		return a, a.applyChatItems(msg)
+
+	case chatSentMsg:
+		return a, a.applyChatSent(msg)
+
+	case chatActionMsg:
+		return a, a.applyChatAction(msg)
+
+	case chatEditorMsg:
+		return a, a.applyChatEditor(msg)
+
+	case chatCheckedMsg:
+		return a, a.applyChatChecked(msg)
+
+	case chatInstalledMsg:
+		return a, a.applyChatInstalled(msg)
+
+	case chatStartedMsg:
+		return a, a.applyChatStarted(msg)
+
+	case openChatMsg:
+		return a, a.enterChat(msg.sess.ID, msg.sess.TaskID, msg.sess.Agent)
+
+	case takeoverChatMsg:
+		cmd := a.enterChat(msg.sess.ID, msg.sess.TaskID, msg.sess.Agent)
+		a.chat.takeover = msg.ref
+		a.status = flash{kind: flashEdit, text: fmt.Sprintf(
+			"run %d is paused — leave the chat to say what it does next", msg.ref.runID)}
+		return a, cmd
+
+	case tea.PasteMsg:
+		if a.mode == modeChat && !a.modal.Active() && a.promptKind == promptNone {
+			return a.chatPaste(msg)
+		}
+		return a.forward(msg)
+
 	case sessionsForPickerMsg:
 		return a, a.openSessionPicker(msg)
 
@@ -1071,6 +1144,13 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case runsForViewMsg:
 		return a, a.openRunViewForTask(msg)
+
+	case agentsCheckedMsg:
+		return a, a.applyAgentsChecked(msg)
+
+	case workflowAgentMissingMsg:
+		a.offerWorkflowAdapter(msg)
+		return a, nil
 
 	case takeoverReturnedMsg:
 		a.openTakeoverPicker(msg)
@@ -1127,6 +1207,10 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case paneTickMsg:
 		return a, a.capturePreview()
 
+	case chatPreviewMsg:
+		a.applyPreviewPerms(msg)
+		return a, nil
+
 	case panePreviewMsg:
 		a.applyPanePreview(msg)
 		return a, nil
@@ -1162,9 +1246,6 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		)
 
 	case sessionResumedMsg:
-		if msg.takeover.set() {
-			return a, a.takeoverReturned(msg)
-		}
 		if msg.err != nil {
 			a.status = flash{text: "claude: " + msg.err.Error(), isErr: true}
 			return a, nil
@@ -1220,6 +1301,11 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// the same tick; the list reload it would otherwise get is what
 		// syncDetail does when the view is left. The agents view is all
 		// session markers, and tails its log the same way.
+		// The chat view reads its session on every tick: with no change
+		// watcher it has nothing else to go by.
+		if a.mode == modeChat {
+			return a, a.loadChatSession()
+		}
 		if !msg.changed {
 			return a, tea.Batch(a.diffLoad(), a.runDiffLoad())
 		}
@@ -1249,6 +1335,11 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case dbChangedMsg:
+		// The chat view reloads its own two rows, whatever is being typed;
+		// the list catches up when the view is left.
+		if a.mode == modeChat {
+			return a, a.loadChatSession()
+		}
 		// Coalesce: a reload already on its way may or may not have read
 		// the data this change wrote, so remember it and re-check once
 		// that load settles rather than either stacking a second fan-out
@@ -1393,8 +1484,12 @@ func (a app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.saveBody(msg.id, msg.path)
 	}
 
-	// Everything else (cursor blinks, mouse, paste) flows to the active
-	// components.
+	return a.forward(msg)
+}
+
+// forward hands everything else (cursor blinks, mouse, paste) to the active
+// components.
+func (a app) forward(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	var cmd tea.Cmd
 	if a.modal.Active() {
@@ -1456,6 +1551,15 @@ func (a app) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// An open session picker swallows all keys.
 	if a.sessionPicker.open {
 		return a.handleSessionPickerKey(msg)
+	}
+
+	if a.choice.picker.open {
+		return a.handleChatChoiceKey(msg)
+	}
+
+	// The agent picker of a new chat session.
+	if a.cs.agentPicker.open {
+		return a.handleAgentPickerKey(msg)
 	}
 
 	// The task search overlay too.
@@ -1552,6 +1656,11 @@ func (a app) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// column is shared by the list and agents views.
 	if cmd, handled := a.handleConfirmKey(msg); handled {
 		return a, cmd
+	}
+
+	// The chat view owns the keyboard: most of it is typing.
+	if a.mode == modeChat {
+		return a.handleChatKey(msg)
 	}
 
 	// The standup view owns the keyboard: there is no list beneath it to
@@ -2576,6 +2685,9 @@ func (a *app) resize() {
 		a.dp.SetSize(max(detailWidth, 10), max(a.bodyHeight-1, 1))
 		a.renderer, _ = newBodyRenderer(detailWidth-2, a.isDark)
 	}
+	if a.mode == modeChat {
+		a.chatResize()
+	}
 	a.list.SetSize(listWidth, a.bodyHeight)
 	a.modal.SetSize(a.width, a.height)
 	a.stv.input.SetWidth(a.settingsFieldWidth() - 1) // its cursor takes a cell
@@ -2660,6 +2772,11 @@ func (a app) submitPrompt() (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		return a, a.launchSessionCmd(target, value, label)
+	case promptChatCwd:
+		if value == "" {
+			return a, nil
+		}
+		return a, a.startChat(value)
 	case promptWorkflowCwd:
 		if value == "" || pendingRun == nil {
 			return a, nil
@@ -3027,6 +3144,9 @@ func (a app) View() tea.View {
 	case modeUsage:
 		splits = nil
 		body = a.usageBody()
+	case modeChat:
+		splits = nil
+		body = a.chatView()
 	default:
 		body = a.listBody()
 	}
@@ -3049,7 +3169,7 @@ func (a app) View() tea.View {
 	// the design's splice.
 	if a.palette.open || a.helpOpen || a.urlPicker.open || a.sessionPicker.open ||
 		a.projectPicker.open || a.parentPicker.open || a.depPicker.open || a.lp.open || a.wfPicker.open || a.wfRunPicker.open || a.searchOpen ||
-		a.gatePicker.open || a.takeover.open || a.retry.open {
+		a.gatePicker.open || a.takeover.open || a.retry.open || a.cs.agentPicker.open || a.choice.picker.open {
 		box := a.paletteView()
 		switch {
 		case a.helpOpen:
@@ -3078,6 +3198,10 @@ func (a app) View() tea.View {
 			box = a.takeoverPickerView()
 		case a.retry.open:
 			box = a.retryPickerView()
+		case a.cs.agentPicker.open:
+			box = a.agentPickerView()
+		case a.choice.picker.open:
+			box = a.chatChoiceView()
 		}
 		rows := strings.Split(box, "\n")
 		if maxRows := max(a.height-1, 1); len(rows) > maxRows {
@@ -3145,6 +3269,11 @@ func (a app) headerLine() string {
 		left += s.HeaderView.Render("settings")
 	case modeUsage:
 		left += s.HeaderView.Render("usage")
+	case modeChat:
+		left += s.HeaderView.Render(fmt.Sprintf("chat #%d", a.chat.taskID))
+		if a.chat.sess.Label != "" {
+			left += s.HeaderSep.Render("  ·  ") + s.CountLabel.Render(truncTail(oneLine(a.chat.sess.Label), max(a.width/4, 10), s.Glyphs.Ellipsis))
+		}
 	default:
 		left += s.HeaderView.Render("live")
 		// State is the default and needs no announcing; any other grouping
@@ -3166,7 +3295,7 @@ func (a app) headerLine() string {
 	// triaging one project or everything. Standup and workflows are
 	// deliberately global, so they stay unqualified, as is usage (every
 	// session on the machine); the run view names its run instead.
-	if a.mode != modeStandup && a.mode != modeWorkflows && a.mode != modeRun && a.mode != modeUsage {
+	if a.mode != modeStandup && a.mode != modeWorkflows && a.mode != modeRun && a.mode != modeUsage && a.mode != modeChat {
 		if p, ok := a.selectedProject(); ok {
 			left += s.HeaderSep.Render("  ·  ") + s.HeaderView.Render(p.Name)
 		}
@@ -3174,6 +3303,11 @@ func (a app) headerLine() string {
 
 	right := ""
 	switch {
+	case a.mode == modeChat:
+		// The mode is always on screen, here and above the prompt box.
+		if a.chat.sess.Mode != "" {
+			right = s.CountLabel.Render("mode ") + s.CountNum.Render(oneLine(a.valueName(optionMode, a.chat.sess.Mode))) + "  "
+		}
 	case a.mode == modeStandup:
 		right = s.CountLabel.Render(task.WindowLabel(a.standupSince, time.Now())) + "  "
 	case a.mode == modeWorkflows:
@@ -3184,8 +3318,9 @@ func (a app) headerLine() string {
 		right = s.CountNum.Render(fmt.Sprintf("%d", len(a.workflows))) +
 			s.CountLabel.Render(" "+noun) + "  "
 	case a.mode == modeRun:
-		mark, style := runStateCell(s, a.rv.run.State)
-		right = style.Render(mark+" "+string(a.rv.run.State)) + "  "
+		said, state := a.rv.stateText()
+		mark, style := runStateCell(s, state)
+		right = style.Render(mark+" "+said) + "  "
 	case a.mode == modeSchedules:
 		noun := "schedules"
 		if len(a.sv.rows) == 1 {
@@ -3411,6 +3546,9 @@ func (a app) footer() string {
 	}
 	if a.mode == modeSettings {
 		hints = a.settingsHints()
+	}
+	if a.mode == modeChat {
+		hints = a.chatHints()
 	}
 	if a.mode == modeUsage {
 		hints = [][2]string{{"j/k", "scroll"}, {"g/G", "top / bottom"}, {"N", "note"}, {"esc/q", "back"}, {"?", "help"}}

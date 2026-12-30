@@ -76,7 +76,7 @@ func TestBreaking(t *testing.T) {
 		{"frame type changed", func(d *Document) { d.Frames.Stream = 2 }, true},
 
 		{"new method", func(d *Document) {
-			d.Methods = append(d.Methods, DocMethod{Name: "session.list", Access: AccessOpen})
+			d.Methods = append(d.Methods, DocMethod{Name: "session.fork", Access: AccessOpen})
 		}, false},
 		{"new optional param", func(d *Document) {
 			m := method(d, MethodRunGet)

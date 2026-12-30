@@ -305,7 +305,7 @@ func (p picker[T]) render(s Styles, width, termHeight int, v pickerView[T]) stri
 	switch {
 	case len(p.items) == 0 && v.empty != "":
 		body = append(body, "  "+s.Muted.Render(v.empty))
-	case len(rows) == 0 && v.noMatch != "":
+	case len(rows) == 0 && v.noMatch != "" && (p.query != "" || p.pinned == 0):
 		body = append(body, "  "+s.Muted.Render(v.noMatch))
 	}
 

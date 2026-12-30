@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// The stream-json log a headless step writes (see RunHeadless) is one
+// The stream-json log `claude -p` wrote for a step is one
 // event per line, most of it noise to a person watching the step: system
 // bookkeeping, rate-limit events, the model's thinking, tool results, and
 // finally a result event that repeats the last message. RenderStream

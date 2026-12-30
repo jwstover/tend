@@ -207,6 +207,9 @@ func Validate(steps []Step, edges []Edge) []Problem {
 				add(st, "%q loops back to %s with no max iterations", e.Outcome, steps[to].Name)
 			}
 		}
+		for _, msg := range SettingProblems(st) {
+			add(st, "%s", msg)
+		}
 		if st.Kind == StepAgent {
 			if st.PermissionMode == "" {
 				add(st, "no permission mode: the step runs under your own settings, and a tool call they do not allow stops an unattended run; set a mode on the step")

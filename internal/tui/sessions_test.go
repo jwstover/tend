@@ -66,7 +66,7 @@ func stepR(t *testing.T, m tea.Model) tea.Model {
 	return m3
 }
 
-func TestSessionsKeyNoSessionsOpensCwdPrompt(t *testing.T) {
+func TestSessionsKeyNoSessionsOffersBothKinds(t *testing.T) {
 	ctx := context.Background()
 	m, s := newTestApp(t)
 	if _, err := s.AddTask(ctx, "do the thing"); err != nil {
@@ -75,12 +75,21 @@ func TestSessionsKeyNoSessionsOpensCwdPrompt(t *testing.T) {
 	m = drive(t, m, refreshMsg{})
 
 	m = stepR(t, m)
+	if !m.(app).sessionPicker.open {
+		t.Fatal("picker not open with no existing sessions")
+	}
+	content := ansi.Strip(m.View().Content)
+	chat, tmux := strings.Index(content, "+ new chat session"), strings.Index(content, "+ new tmux session")
+	if chat < 0 || tmux < chat {
+		t.Errorf("picker should offer a chat session first, then tmux:\n%s", content)
+	}
+
+	// The second row is the tmux launch, as before.
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	a := m.(app)
 	if a.promptKind != promptSessionCwd {
 		t.Fatalf("promptKind = %v, want promptSessionCwd", a.promptKind)
-	}
-	if a.sessionPicker.open {
-		t.Error("picker should be skipped with no existing sessions")
 	}
 	if a.prompt.Value() != a.startCwd {
 		t.Errorf("prompt prefilled with %q, want startCwd %q", a.prompt.Value(), a.startCwd)
@@ -112,7 +121,7 @@ func TestSessionsKeyWithSessionsOpensPicker(t *testing.T) {
 	}
 
 	content := ansi.Strip(m.View().Content)
-	for _, want := range []string{"claude sessions", "+ new session", "work"} {
+	for _, want := range []string{"sessions —", "+ new chat session", "+ new tmux session", "work"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("picker missing %q:\n%s", want, content)
 		}
@@ -130,7 +139,8 @@ func TestSessionPickerEnterOnNewRowOpensPromptWithLastCwd(t *testing.T) {
 		t.Fatalf("CreateSession: %v", err)
 	}
 	m = drive(t, m, refreshMsg{})
-	m = stepR(t, m) // picker open, sel = 0 (+ new session)
+	m = stepR(t, m) // picker open, sel = 0 (+ new chat session)
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 
 	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyEnter})
 	a := m.(app)
@@ -243,12 +253,12 @@ func TestSessionPickerClampsToMaxRows(t *testing.T) {
 // with it.
 func TestSessionPickerScrollsWithTheHighlight(t *testing.T) {
 	m := pickerWithSessions(t, sessionLabels(25)...)
-	for range 11 { // 0 → 11: the eleventh session, one past the window
+	for range 12 { // 0 → 12: the eleventh session, one past the window
 		m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	a := m.(app)
-	if a.sessionPicker.sel != 11 || a.sessionPicker.top != 1 {
-		t.Fatalf("sel, top = %d, %d; want 11, 1", a.sessionPicker.sel, a.sessionPicker.top)
+	if a.sessionPicker.sel != 12 || a.sessionPicker.top != 1 {
+		t.Fatalf("sel, top = %d, %d; want 12, 1", a.sessionPicker.sel, a.sessionPicker.top)
 	}
 	content := ansi.Strip(m.View().Content)
 	for _, want := range []string{"s-24", "s-15", "↑ 1 more", "↓ 14 more"} {
@@ -261,7 +271,7 @@ func TestSessionPickerScrollsWithTheHighlight(t *testing.T) {
 	}
 
 	// Back up to the top row pulls the window back too.
-	for range 11 {
+	for range 12 {
 		m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyUp})
 	}
 	a = m.(app)
@@ -274,7 +284,7 @@ func TestSessionPickerScrollsWithTheHighlight(t *testing.T) {
 // session overall, so what the user reads is what they get.
 func TestSessionPickerDigitPicksVisibleRow(t *testing.T) {
 	m := pickerWithSessions(t, sessionLabels(25)...)
-	for range 11 {
+	for range 12 {
 		m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
 	}
 	a := m.(app)
@@ -297,13 +307,13 @@ func TestSessionPickerFitsAShortTerminal(t *testing.T) {
 	m := pickerWithSessions(t, sessionLabels(25)...)
 	m = drive(t, m, tea.WindowSizeMsg{Width: 100, Height: 14})
 	content := ansi.Strip(m.View().Content)
-	for _, want := range []string{"claude sessions", "+ new session", "s-25", "s-21", "↓ 20 more"} {
+	for _, want := range []string{"sessions —", "+ new chat session", "+ new tmux session", "s-25", "s-22", "↓ 21 more"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("picker missing %q on a 14-row terminal:\n%s", want, content)
 		}
 	}
-	if strings.Contains(content, "s-20") {
-		t.Errorf("sixth session shown on a terminal with room for five:\n%s", content)
+	if strings.Contains(content, "s-21") {
+		t.Errorf("fifth session shown on a terminal with room for four:\n%s", content)
 	}
 }
 
@@ -327,7 +337,8 @@ func TestSessionPickerTypeToFilter(t *testing.T) {
 		t.Errorf("filtered picker should show beta and not alpha:\n%s", content)
 	}
 
-	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown}) // onto the one match
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown})
+	m = drive(t, m, tea.KeyPressMsg{Code: tea.KeyDown}) // past the new rows, onto the one match
 	m2, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m2.(app).sessionPicker.open {
 		t.Error("picker still open after enter on a filtered match")
@@ -345,7 +356,7 @@ func TestSessionPickerNoMatchThenBackspace(t *testing.T) {
 		m = drive(t, m, keyPress(r))
 	}
 	content := ansi.Strip(m.View().Content)
-	if !strings.Contains(content, "no matching sessions") || !strings.Contains(content, "+ new session") {
+	if !strings.Contains(content, "no matching sessions") || !strings.Contains(content, "+ new chat session") {
 		t.Errorf("empty filter result should say so and keep the new row:\n%s", content)
 	}
 	for range 3 {

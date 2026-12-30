@@ -5,7 +5,6 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/jwstover/tend/internal/agent"
 	"github.com/jwstover/tend/internal/task"
 	"github.com/jwstover/tend/internal/workflow"
 )
@@ -20,7 +19,8 @@ import (
 //  1. `w` lists the workflows (workflowsForRunMsg) and opens a picker in
 //     the session/project picker mould.
 //  2. Picking one checks it can run at all -- it has steps, every step's
-//     prompt renders, claude is on $PATH -- (workflowRunReadyMsg), then
+//     prompt renders, the agents they run on can be run (offering to
+//     install a missing adapter) -- (workflowRunReadyMsg), then
 //     prompts for a cwd, defaulting to the task's most recent session
 //     directory like a plain launch does.
 //  3. Submitting the cwd sends run.start (workflowRunStartedMsg).
@@ -31,13 +31,6 @@ type workflowRunRequest struct {
 	t task.Task
 	w workflow.Workflow
 }
-
-// checkInstalled is agent.CheckInstalled behind a seam, for the same
-// reason runRecap is one: the launch path fires from the Update loop the
-// tests drive, and this repo's own dev machine has claude installed while
-// CI does not, so a direct call would make the tests' outcome depend on
-// the host.
-var checkInstalled = agent.CheckInstalled
 
 // loadWorkflowsForRun fetches the workflows to choose from, off the
 // update loop, and opens the picker once loaded.
@@ -94,12 +87,11 @@ func (a app) handleWorkflowRunPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 
 // checkWorkflowRunnableCmd decides whether the picked workflow can run
 // before anything is written: it needs at least one step, every step's
-// prompt must render (the runner would fail the run on the same error,
-// but here a typo reads as an authoring problem rather than a failed
-// run), and claude and tmux must both be on $PATH, since the runner
-// lives in tmux and runs claude. Anything missing is refused with a
-// flash that names it, so the picker never leads to a half-made run.
-// The task's sessions are loaded alongside to seed the cwd prompt.
+// prompt must render (the run would fail on the same error, but here a typo
+// reads as an authoring problem rather than a failed run), and each step's
+// agent must be there. Anything missing is refused with a flash that names
+// it, so the picker never leads to a half-made run. The task's sessions are
+// loaded alongside to seed the cwd prompt.
 func (a app) checkWorkflowRunnableCmd(t task.Task, w workflow.Workflow) tea.Cmd {
 	return func() tea.Msg {
 		steps, err := a.store.ListSteps(a.ctx, w.ID)
@@ -109,6 +101,7 @@ func (a app) checkWorkflowRunnableCmd(t task.Task, w workflow.Workflow) tea.Cmd 
 		if len(steps) == 0 {
 			return statusMsg{isErr: true, text: fmt.Sprintf("%s has no steps — press W to add one", w.Name)}
 		}
+		checked := map[string]bool{}
 		for _, st := range steps {
 			if st.Kind == workflow.StepGate && st.PromptMD == "" {
 				continue
@@ -116,9 +109,18 @@ func (a app) checkWorkflowRunnableCmd(t task.Task, w workflow.Workflow) tea.Cmd 
 			if err := workflow.ValidatePrompt(st.PromptMD); err != nil {
 				return statusMsg{isErr: true, text: fmt.Sprintf("%s / %s: %v", w.Name, st.Name, err)}
 			}
-		}
-		if err := checkInstalled(); err != nil {
-			return errMsg{err}
+			name := workflow.AgentOrDefault(st.Agent)
+			if st.Kind == workflow.StepGate || checked[name] {
+				continue
+			}
+			checked[name] = true
+			install, err := machineAgents.Check(a.ctx, name)
+			if err != nil {
+				return statusMsg{isErr: true, text: fmt.Sprintf("%s / %s: %v", w.Name, st.Name, err)}
+			}
+			if install != "" {
+				return workflowAgentMissingMsg{t: t, w: w, name: name, install: install}
+			}
 		}
 		sessions, err := a.store.ListSessionsForTask(a.ctx, t.ID)
 		if err != nil {
@@ -129,6 +131,35 @@ func (a app) checkWorkflowRunnableCmd(t task.Task, w workflow.Workflow) tea.Cmd 
 			defaultCwd: a.defaultCwd(sessions, t.ProjectID),
 		}
 	}
+}
+
+// offerWorkflowAdapter asks to install the adapter a step needs, then checks
+// the workflow again.
+func (a *app) offerWorkflowAdapter(msg workflowAgentMissingMsg) {
+	if a.inputBusy() {
+		a.status = flash{isErr: true, text: msg.install + " is not installed: press w again to install it"}
+		return
+	}
+	a.confirm = &confirmation{
+		title: fmt.Sprintf("%s needs %s, which is not installed. Install it with npm?", agentTitle(msg.name), msg.install),
+		desc:  "install into tend's data folder",
+		run: func(a app) tea.Cmd {
+			return tea.Batch(
+				statusCmd(flash{text: "installing " + msg.install + a.styles.Glyphs.Ellipsis}),
+				func() tea.Msg {
+					log, err := machineAgents.Install(a.ctx, msg.name)
+					if err != nil {
+						text := "install failed: " + err.Error()
+						if log != "" {
+							text += " — see " + tildePath(log)
+						}
+						return statusMsg{isErr: true, text: text}
+					}
+					return a.checkWorkflowRunnableCmd(msg.t, msg.w)()
+				})
+		},
+	}
+	a.resize()
 }
 
 // openWorkflowCwdPrompt collects the working directory for the run,

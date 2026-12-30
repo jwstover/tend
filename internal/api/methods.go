@@ -25,6 +25,18 @@ const (
 	MethodRunLog          = "run.log"
 	MethodApprovalList    = "approval.list"
 	MethodApprovalAnswer  = "approval.answer"
+
+	MethodSessionList      = "session.list"
+	MethodSessionGet       = "session.get"
+	MethodSessionStart     = "session.start"
+	MethodSessionPrompt    = "session.prompt"
+	MethodSessionInterrupt = "session.interrupt"
+	MethodSessionStop      = "session.stop"
+	// MethodSessionStopBackground stops the commands an agent left running.
+	MethodSessionStopBackground = "session.stop_background"
+	MethodSessionResume         = "session.resume"
+	MethodSessionSetOptions     = "session.set_options"
+	MethodSessionTranscript     = "session.transcript"
 )
 
 // Empty is the parameters or result of a method that has none.
@@ -172,6 +184,8 @@ type RunLogParams struct {
 // open approvals.
 type ApprovalListParams struct {
 	RunID RunID `json:"run_id,omitempty"`
+	// SessionID lists only that session's permission requests.
+	SessionID SessionID `json:"session_id,omitempty"`
 }
 
 // ApprovalListResult is the open approvals.
@@ -190,6 +204,77 @@ type ApprovalAnswerParams struct {
 // ApprovalAnswerResult is the approval with its answer.
 type ApprovalAnswerResult struct {
 	Approval Approval `json:"approval"`
+}
+
+// SessionListParams narrows session.list; with nothing set it lists every
+// session.
+type SessionListParams struct {
+	TaskID TaskID `json:"task_id,omitempty"`
+	// LiveOnly leaves out sessions that have ended.
+	LiveOnly bool `json:"live_only,omitempty"`
+}
+
+// SessionListResult is the sessions, most recently active first.
+type SessionListResult struct {
+	Sessions []Session `json:"sessions"`
+}
+
+// SessionGetParams names a session.
+type SessionGetParams struct {
+	SessionID SessionID `json:"session_id"`
+}
+
+// SessionStartParams starts an agent on a task.
+type SessionStartParams struct {
+	RequestID RequestID `json:"request_id"`
+	TaskID    TaskID    `json:"task_id"`
+	// Agent is the agent's name, claude or codex.
+	Agent string `json:"agent"`
+	// Cwd defaults to where the task was last worked on, else its
+	// project's directory.
+	Cwd string `json:"cwd,omitempty"`
+	// Model and Mode are the agent's own ids. Unset, the agent's default
+	// model and the mode that asks first are used.
+	Model string `json:"model,omitempty"`
+	Mode  string `json:"mode,omitempty"`
+	// Prompt is sent once the agent is ready.
+	Prompt string `json:"prompt,omitempty"`
+}
+
+// SessionActionParams names the session that session.interrupt,
+// session.stop, session.stop_background or session.resume acts on.
+type SessionActionParams struct {
+	RequestID RequestID `json:"request_id"`
+	SessionID SessionID `json:"session_id"`
+}
+
+// SessionPromptParams sends a prompt. A session closed while idle is
+// resumed first; one still on its last prompt refuses with busy.
+type SessionPromptParams struct {
+	RequestID RequestID `json:"request_id"`
+	SessionID SessionID `json:"session_id"`
+	Text      string    `json:"text"`
+}
+
+// SessionSetOptionsParams changes a session's model or mode.
+type SessionSetOptionsParams struct {
+	RequestID RequestID `json:"request_id"`
+	SessionID SessionID `json:"session_id"`
+	Model     string    `json:"model,omitempty"`
+	Mode      string    `json:"mode,omitempty"`
+}
+
+// SessionResult is a session: for a change, as it was left.
+type SessionResult struct {
+	Session Session `json:"session"`
+}
+
+// SessionTranscriptParams opens a session's transcript.
+type SessionTranscriptParams struct {
+	SessionID SessionID `json:"session_id"`
+	// Offset is the byte of the saved transcript to start from. Unsaved
+	// items are not part of it.
+	Offset int64 `json:"offset,omitempty"`
 }
 
 // Method describes one method: its name, who may call it and the types of
@@ -231,5 +316,15 @@ func Methods() []Method {
 		method[RunLogParams, StreamResult](MethodRunLog, AccessOpen, "Stream a step's log."),
 		method[ApprovalListParams, ApprovalListResult](MethodApprovalList, AccessOpen, "List open approvals."),
 		method[ApprovalAnswerParams, ApprovalAnswerResult](MethodApprovalAnswer, AccessOpen, "Answer an approval."),
+		method[SessionListParams, SessionListResult](MethodSessionList, AccessOpen, "List sessions."),
+		method[SessionGetParams, SessionResult](MethodSessionGet, AccessOpen, "Get a session."),
+		method[SessionStartParams, SessionResult](MethodSessionStart, AccessOpen, "Start an agent on a task."),
+		method[SessionPromptParams, SessionResult](MethodSessionPrompt, AccessOpen, "Send a prompt."),
+		method[SessionActionParams, SessionResult](MethodSessionInterrupt, AccessOpen, "Interrupt the turn under way."),
+		method[SessionActionParams, SessionResult](MethodSessionStop, AccessOpen, "End a session."),
+		method[SessionActionParams, SessionResult](MethodSessionStopBackground, AccessOpen, "Stop what the agent left running."),
+		method[SessionActionParams, SessionResult](MethodSessionResume, AccessOpen, "Start an ended session again."),
+		method[SessionSetOptionsParams, SessionResult](MethodSessionSetOptions, AccessOpen, "Change the model or mode."),
+		method[SessionTranscriptParams, StreamResult](MethodSessionTranscript, AccessOpen, "Stream a session's transcript."),
 	}
 }
